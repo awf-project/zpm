@@ -34,13 +34,6 @@ zig-cache/
 .specify/
 
 .zpm
-npm-cache/
-
-# Hugo static site
-site/public/
-site/node_modules/
-site/resources/
-hugo_stats.json
 
 # Git worktrees
 .worktrees/

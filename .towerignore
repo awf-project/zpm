@@ -12,11 +12,6 @@ zig-cache/
 zig-pkg/
 *.o
 /test_*
-/npm-cache/
-/site/public/
-/site/resources/
-/site/hugo_stats.json
-/site/.hugo_build.lock
 /ffi/zpm-prolog-ffi/
 
 # Local runtime/index state and parallel checkouts

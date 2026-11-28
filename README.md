@@ -22,7 +22,6 @@ Large Language Models with a Prolog inference engine for deterministic logical r
 - Knowledge base persistence: durable storage via write-ahead journal and fresh-engine-validated snapshots with automatic recovery
 - Named memory segments for domain-isolated knowledge bases with independent WAL/snapshot persistence, read-only mount mode, project and global scope, cross-memory queries via Prolog module qualification, and discoverable `memory` selectors in MCP schemas and CLI help
 - Persistent mount manifest (`.zpm/mounts.json`) for durable memory configuration across CLI invocations
-- Documentation site with Hugo/Thulite (Doks) and GitHub Pages auto-deployment
 - Zero external runtime dependencies (statically linked, including Prolog library)
 
 ## Quick Start
@@ -106,9 +105,9 @@ zpm get-knowledge-schema --memory feature_auth
 zpm memory mount --name feature_auth --mode ro
 ```
 
-The optional `--memory` flag selects a mounted segment. Omitting it keeps unqualified reads in the default memory. Memory-aware MCP tools advertise the optional string `memory` argument in `tools/list`, so clients can discover it before calling a tool. Use `zpm get-knowledge-schema --memory <name>` to inspect predicates in a named segment; see [Schema Discovery](docs/user-guide/schema-discovery.md) for an example.
+The optional `--memory` flag selects a mounted segment. Omitting it keeps unqualified reads in the default memory. Memory-aware MCP tools advertise the optional string `memory` argument in `tools/list`, so clients can discover it before calling a tool. Use `zpm get-knowledge-schema --memory <name>` to inspect predicates in a named segment; see [Schema Discovery](https://docs.awf-project.ai/zpm/user-guide/schema-discovery-explore-the-knowledge-base/) for an example.
 
-See the [CLI Reference](docs/reference/cli.md) for the full list of tool subcommands and flags.
+See the [CLI Reference](https://docs.awf-project.ai/zpm/reference/cli-reference/) for the full list of tool subcommands and flags.
 
 ### Connect via MCP Client
 
@@ -174,24 +173,15 @@ Add zpm to your MCP client configuration. For example, in Claude Code's `setting
 
 ## Documentation
 
-Browse the documentation online at **https://docs.awf-project.ai/zpm/** or in the [`docs/`](docs/) directory:
+The [ZPM documentation](https://docs.awf-project.ai/zpm/) includes these guides and references.
 
-- [Project Brief](docs/project-brief.md) -- Vision and objectives
-- [Getting Started](docs/getting-started/) -- Build, install, and first steps
-- [Reference](docs/reference/) -- MCP tools and protocol details
-- [Snapshot recovery](docs/user-guide/persistence.md#recover-an-invalid-snapshot-safely) -- Repair snapshots created by affected versions
-- [ADR](docs/ADR/) -- Architecture Decision Records
+- [Project Brief](https://docs.awf-project.ai/zpm/project-brief-zpm/) -- Vision and objectives
+- [Getting Started](https://docs.awf-project.ai/zpm/getting-started/) -- Build, install, and first steps
+- [Reference](https://docs.awf-project.ai/zpm/reference/) -- MCP tools and protocol details
+- [Snapshot recovery](https://docs.awf-project.ai/zpm/user-guide/knowledge-base-persistence/#recover-an-invalid-snapshot-safely) -- Repair snapshots created by affected versions
+- [ADR](https://docs.awf-project.ai/zpm/adr/) -- Architecture Decision Records
 
-To preview the documentation site locally:
-
-Install Hugo 0.169.0, Node.js 26, and the native [Dart Sass CLI](https://gohugo.io/installation/dart-sass/) 1.108.1 first.
-Ensure `hugo` and `sass` are on `PATH`; Thulite 3 requires Dart Sass with the embedded protocol.
-
-```bash
-cd site && npm ci && npm run dev
-```
-
-Run `npm run build` from `site/` for the production build used by CI.
+To update these pages, edit `content/zpm/` in the shared documentation repository.
 
 ## License
 
