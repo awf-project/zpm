@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help build release install test functional-test upgrade-test fmt lint clean check docs docs-serve docs-clean
+.PHONY: help build release install test functional-test upgrade-test fmt lint clean check
 
 INSTALL_DIR ?= $(HOME)/.local/bin
 
@@ -43,12 +43,3 @@ check: lint test functional-test ## Run all checks
 
 clean: ## Remove build artifacts
 	rm -rf zig-out .zig-cache
-
-docs: ## Build the Hugo static site
-	cd site && npm ci && npx hugo --minify
-
-docs-serve: ## Start Hugo development server with live reload
-	cd site && npm ci && npm run dev
-
-docs-clean: ## Remove Hugo build artifacts
-	rm -rf site/public site/resources site/.hugo_build.lock

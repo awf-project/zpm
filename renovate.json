@@ -7,22 +7,7 @@
   "git-submodules": {
     "enabled": true
   },
-  "customManagers": [
-    {
-      "customType": "regex",
-      "managerFilePatterns": ["/^\\.github/workflows/hugo\\.yml$/"],
-      "matchStrings": ["HUGO_VERSION: \"(?<currentValue>[0-9.]+)\""],
-      "depNameTemplate": "gohugoio/hugo",
-      "datasourceTemplate": "github-releases"
-    }
-  ],
   "packageRules": [
-    {
-      "description": "Group compatible documentation dependencies",
-      "matchManagers": ["npm"],
-      "matchUpdateTypes": ["minor", "patch"],
-      "groupName": "documentation dependencies"
-    },
     {
       "description": "Group compatible GitHub Actions updates",
       "matchManagers": ["github-actions"],

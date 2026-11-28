@@ -1,6 +1,6 @@
 ## Project
 
-zpm is a Prolog inference engine for the Model Context Protocol (MCP), written in Zig. It enables deterministic logical reasoning for AI agents via STDIO JSON-RPC transport. F001–F015 are complete (MCP server, Trealla-based Prolog engine, knowledge/supervision tools, persistence, multi-platform releases, docs site); F016 migrates the backend from scryer-prolog to Trealla.
+zpm is a Prolog inference engine for the Model Context Protocol (MCP), written in Zig. It enables deterministic logical reasoning for AI agents via STDIO JSON-RPC transport. F001–F015 are complete (MCP server, Trealla-based Prolog engine, knowledge/supervision tools, persistence, multi-platform releases); F016 migrates the backend from scryer-prolog to Trealla.
 
 ## Build & Run
 
@@ -33,15 +33,10 @@ ffi/
   trealla/        # Trealla Prolog C source (git submodule, compiled by build.zig)
 tests/
   functional_mcp_server_test.sh
-docs/
-  project-brief.md          # Vision, personas, MVP scope
-  reference/mcp-tools.md    # Protocol and tool specs
-  getting-started/mcp-server.md
-  ADR/
 ```
 
 - Executable-only project (no library module); `src/main.zig` is the single root
-- Flat module structure; hexagonal architecture deferred until domain complexity justifies it (see [ADR-0004](docs/ADR/0004-trealla-prolog-via-c-ffi-replacing-scryer.md) for the current Prolog backend rationale)
+- Flat module structure; hexagonal architecture deferred until domain complexity justifies it (see [ADR-0004](https://docs.awf-project.ai/zpm/adr/0004-trealla-prolog-via-c-ffi-replacing-scryer-prolog/) for the current Prolog backend rationale)
 - Engine module (`src/prolog/engine.zig`) calls Trealla's `pl_*` C API directly via extern declarations in `ffi.zig`; glue logic (stdout capture, output parsing, assertz wrapping) lives in `capture.zig` + `engine.zig`
 - MCP protocol version `2026-07-28`, server capabilities: tools only (`listChanged: true`)
 
