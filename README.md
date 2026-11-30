@@ -129,7 +129,7 @@ Add zpm to your MCP client configuration. For example, in Claude Code's `setting
 | Command | Description |
 |---------|-------------|
 | `make build` | Build the server binary |
-| `make check` | Run all checks (lint + test + e2e) |
+| `make quality` | Run all checks (lint + test + e2e) |
 | `make clean` | Remove build artifacts |
 | `make fmt` | Format source code |
 | `make functional-test` | Run end-to-end MCP protocol tests |

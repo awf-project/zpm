@@ -1,23 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"],
-  "timezone": "Europe/Paris",
-  "prConcurrentLimit": 5,
-  "automerge": false,
-  "git-submodules": {
-    "enabled": true
-  },
-  "packageRules": [
-    {
-      "description": "Group compatible GitHub Actions updates",
-      "matchManagers": ["github-actions"],
-      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
-      "groupName": "GitHub Actions"
-    },
-    {
-      "description": "Approve major upgrades from the dependency dashboard",
-      "matchUpdateTypes": ["major"],
-      "dependencyDashboardApproval": true
-    }
+  "extends": [
+    "config:recommended"
   ]
 }
