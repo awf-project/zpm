@@ -1,17 +1,45 @@
-# Tower project configuration (native sidecars).
-# AST tools are exposed, but currently support Rust/Go/PHP only (not Zig).
+# Tower 0.1.8. Keep all installed sidecars discoverable. Zig navigation uses ZLS.
 [extensions]
 disabled = []
 
-# Preserve the existing Zig formatter; file changes may trigger formatting.
+[daemon]
+idle_timeout_secs = 300
+
+[semantic_context]
+enabled = true
+
+[semantic_context.embedding]
+provider = "openai_compatible"
+base_url = "http://127.0.0.1:50000/v1"
+model = "nomic-embed-text"
+allow_remote = false
+
+# Surface storage failures when a durable project memory cannot be opened.
+[agent_memory.storage]
+startup_policy = "fail"
+
+[lsp]
+idle_timeout_secs = 300
+
+# Use ZLS from PATH, matched to the Zig release pinned in CI.
+[lsp.zig]
+command = "zls"
+extensions = ["zig", "zon"]
+
+[lsp.c]
+command = "clangd"
+extensions = ["c", "h"]
+
+# Match the files handled by make fmt. Stdin needs an explicit ZON parser.
 [formatter.tools.zigfmt]
 argv = ["zig", "fmt", "--stdin"]
 extensions = ["zig"]
 
-# Syntax and source-only static checks; full type checking remains `make test`.
-# Formatting remains available through the formatter above and `make lint`.
-# Requires a lint sidecar that accepts [formatter]; this machine uses a tested
-# local override in .tower/extensions/lint/ until the global sidecar is updated.
+[formatter.tools.zonfmt]
+argv = ["zig", "fmt", "--stdin", "--zon"]
+extensions = ["zon"]
+
+# Source checks only. make test also compiles Zig and the Trealla C backend.
 [lint.zig]
 command = "zig"
 args = ["ast-check", "--color", "off"]
@@ -21,11 +49,21 @@ target = "append"
 regex = '^(?<file>.+):(?<line>\d+):(?<col>\d+): (?<severity>error|warning|note): (?<message>.+)$'
 source = "zig ast-check"
 
-[lsp]
-idle_timeout_secs = 300
+# ShellCheck uses each script's shebang (POSIX installer, Bash functional tests).
+[lint.shell]
+command = "shellcheck"
+args = ["--format=gcc"]
+extensions = ["sh"]
+format = "generic-regex"
+target = "append"
+regex = '^(?<file>.+):(?<line>\d+):(?<col>\d+): (?<severity>error|warning|note): (?<message>.+) \[(?<code>SC\d+)\]$'
+source = "ShellCheck"
 
-[lsp.zig]
-# Project-local ZLS 0.17.0 for Zig 0.17; the binary is ignored by Git.
-# Install from https://zigtools.org/zls/releases/0.17.0/ on a fresh checkout.
-command = ".tower/bin/zls"
-extensions = ["zig", "zon"]
+# Zig and the linked C engine share the same debug executable and session.
+[debug.zig]
+command = "gdb"
+args = ["-nx", "-q", "-i=dap"]
+adapter_type = "gdb"
+idle_ttl_secs = 300
+extensions = ["zig", "c", "h"]
+launch = { program = "zig-out/bin/zpm" }
