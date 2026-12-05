@@ -1,11 +1,7 @@
 # tower index ignore — authoritative, independent of .gitignore.
 # Same syntax as .gitignore. Negate with ! to re-include a path.
 
-# Build artifacts
-target/
-node_modules/
-dist/
-vendor/
+# Zig build output
 zig-out/
 zig-cache/
 .zig-cache/
@@ -14,7 +10,7 @@ zig-pkg/
 /test_*
 /ffi/zpm-prolog-ffi/
 
-# Local runtime/index state and parallel checkouts
+# Local tools, runtime state and parallel checkouts
 /.tower/
 /.zpm/
 /.worktrees/
@@ -22,12 +18,20 @@ zig-pkg/
 /.awf/roles/
 /.awf/skills/
 /.grepai/
+/.idea/
+/.specify/
 
-# Keep ffi/trealla/ indexed: it is the actual Prolog backend source.
+# Keep Trealla's C engine, embedded Prolog libraries and build utilities.
+# ZPM has its own integration tests and fixtures under /tests/.
+/ffi/trealla/tests/
+/ffi/trealla/samples/
+/ffi/trealla/site/
+/ffi/trealla/ports/
 
-# Secrets (must never be fed to the agent/LLM)
+# Secrets
 *.key
 *.pem
 .env
 .env.*
+*.env
 secrets/
