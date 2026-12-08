@@ -346,7 +346,7 @@ const tool_defs: [29]ToolDef = .{
             .{ .mcp_key = "arity", .help = "The arity to rename (optional; if omitted and multiple arities exist, an error is returned)", .required = false, .kind = .integer },
             .{ .mcp_key = "memory", .help = "Target memory segment (optional, defaults to default memory)", .required = false },
             .{ .mcp_key = "dry_run", .help = "Preview the changes without applying them (optional, defaults to false)", .required = false, .kind = .string },
-            .{ .mcp_key = "propagate_cross_memory_refs", .help = "Propagate rename across memory boundaries (optional, not yet implemented)", .required = false, .kind = .string },
+            .{ .mcp_key = "propagate_cross_memory_refs", .help = "Propagate rename across memory boundaries (optional, defaults to false)", .required = false, .kind = .string },
         },
     },
 };
@@ -677,10 +677,14 @@ test "rename-predicate build returns tool with mcp name rename_predicate" {
     return error.ToolNotFound;
 }
 
-test "rename-predicate ToolDef has 6 params with correct kinds and requirements" {
+test "rename predicate registry exposes the stable MCP and CLI contract" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
     const tools = all();
     for (tools) |def| {
         if (std.mem.eql(u8, def.cli_name, "rename-predicate")) {
+            try std.testing.expectEqualStrings("rename_predicate", def.mcp_name);
             try std.testing.expectEqual(@as(usize, 6), def.params.len);
             try std.testing.expectEqualStrings("old_functor", def.params[0].mcp_key);
             try std.testing.expect(def.params[0].required);
@@ -697,9 +701,39 @@ test "rename-predicate ToolDef has 6 params with correct kinds and requirements"
             try std.testing.expectEqualStrings("dry_run", def.params[4].mcp_key);
             try std.testing.expect(!def.params[4].required);
             try std.testing.expectEqual(ParamKind.string, def.params[4].kind);
+            try std.testing.expectEqualStrings(
+                "Preview the changes without applying them (optional, defaults to false)",
+                def.params[4].help,
+            );
             try std.testing.expectEqualStrings("propagate_cross_memory_refs", def.params[5].mcp_key);
             try std.testing.expect(!def.params[5].required);
             try std.testing.expectEqual(ParamKind.string, def.params[5].kind);
+            try std.testing.expectEqualStrings(
+                "Propagate rename across memory boundaries (optional, defaults to false)",
+                def.params[5].help,
+            );
+
+            const built = try def.build(arena.allocator());
+            const schema = built.inputSchema orelse return error.MissingSchema;
+            const properties = schema.properties orelse return error.MissingProperties;
+            const object = switch (properties) {
+                .object => |value| value,
+                else => return error.InvalidProperties,
+            };
+            for ([_][]const u8{ "old_functor", "new_functor", "memory" }) |key| {
+                const property = object.get(key) orelse return error.MissingProperty;
+                const property_object = switch (property) {
+                    .object => |value| value,
+                    else => return error.InvalidProperty,
+                };
+                try std.testing.expectEqualStrings("string", property_object.get("type").?.string);
+            }
+            const arity = object.get("arity") orelse return error.MissingProperty;
+            try std.testing.expectEqualStrings("integer", arity.object.get("type").?.string);
+            for ([_][]const u8{ "dry_run", "propagate_cross_memory_refs" }) |key| {
+                const property = object.get(key) orelse return error.MissingProperty;
+                try std.testing.expectEqualStrings("boolean", property.object.get("type").?.string);
+            }
             return;
         }
     }

@@ -1,6 +1,6 @@
 const std = @import("std");
 const ffi = @import("ffi.zig");
-const Capture = @import("capture.zig").Capture;
+pub const Capture = @import("capture.zig").Capture;
 
 pub const EngineConfig = struct {
     timeout_ms: u64 = 5000,
@@ -146,11 +146,62 @@ pub const Engine = struct {
 
     pub fn deinit(self: *Engine) void {
         if (self.handle) |h| ffi.pl_destroy(h);
-        var it = self.declared_dynamic.iterator();
-        while (it.next()) |entry| self.allocator.free(entry.key_ptr.*);
-        self.declared_dynamic.deinit();
+        deinitDynamicTable(self.allocator, &self.declared_dynamic);
         _ = self.gpa.deinit();
         std.heap.page_allocator.destroy(self);
+    }
+
+    pub const PreparedState = struct {
+        allocator: std.mem.Allocator,
+        declared_dynamic: std.StringHashMap(void),
+        consumed: bool = false,
+
+        pub fn deinit(self: *PreparedState) void {
+            if (self.consumed) return;
+            deinitDynamicTable(self.allocator, &self.declared_dynamic);
+            self.consumed = true;
+        }
+    };
+
+    /// Clone the staged engine metadata into the live engine's allocator.
+    /// Preparing every participant before installation keeps the later commit
+    /// allocation-free, so a failed clone cannot partially refresh live state.
+    pub fn prepareStagedState(self: *Engine, staged: *const Engine) EngineError!PreparedState {
+        if (self.handle == null or staged.handle == null) return EngineError.InitFailed;
+
+        var cloned = std.StringHashMap(void).init(self.allocator);
+        errdefer deinitDynamicTable(self.allocator, &cloned);
+
+        var it = staged.declared_dynamic.iterator();
+        while (it.next()) |entry| {
+            const key = self.allocator.dupe(u8, entry.key_ptr.*) catch
+                return EngineError.OutOfMemory;
+            errdefer self.allocator.free(key);
+            cloned.put(key, {}) catch return EngineError.OutOfMemory;
+        }
+
+        return .{
+            .allocator = self.allocator,
+            .declared_dynamic = cloned,
+        };
+    }
+
+    /// Install a fully prepared replacement without allocating. The Engine
+    /// wrapper, GPA, allocator, configuration and I/O remain stable. Swapping
+    /// only the Trealla handles lets the staged engine deinitialize the old
+    /// live handle after commit.
+    pub fn installStagedState(self: *Engine, staged: *Engine, prepared: *PreparedState) void {
+        std.debug.assert(!prepared.consumed);
+        std.debug.assert(self.handle != null);
+        std.debug.assert(staged.handle != null);
+
+        const old_handle = self.handle;
+        self.handle = staged.handle;
+        staged.handle = old_handle;
+
+        deinitDynamicTable(self.allocator, &self.declared_dynamic);
+        self.declared_dynamic = prepared.declared_dynamic;
+        prepared.consumed = true;
     }
 
     /// Test seam: null out the Trealla handle so subsequent engine calls
@@ -857,21 +908,67 @@ fn parseQueryJson(
     return QueryResult{ .solutions = solutions, .allocator = allocator };
 }
 
-fn freeTerm(allocator: std.mem.Allocator, term: Term) void {
+fn deinitDynamicTable(
+    allocator: std.mem.Allocator,
+    table: *std.StringHashMap(void),
+) void {
+    var it = table.iterator();
+    while (it.next()) |entry| allocator.free(entry.key_ptr.*);
+    table.deinit();
+}
+
+pub fn deinitOwnedTerm(allocator: std.mem.Allocator, term: Term) void {
     switch (term) {
         .atom => |s| allocator.free(s),
         .variable => |s| allocator.free(s),
         .list => |items| {
-            for (items) |item| freeTerm(allocator, item);
+            for (items) |item| deinitOwnedTerm(allocator, item);
             allocator.free(items);
         },
         .compound => |c| {
             allocator.free(c.functor);
-            for (c.args) |arg| freeTerm(allocator, arg);
+            for (c.args) |arg| deinitOwnedTerm(allocator, arg);
             allocator.free(c.args);
         },
         .integer, .float => {},
     }
+}
+
+const freeTerm = deinitOwnedTerm;
+
+pub fn cloneOwnedTerm(allocator: std.mem.Allocator, term: Term) error{OutOfMemory}!Term {
+    return switch (term) {
+        .atom => |value| .{ .atom = allocator.dupe(u8, value) catch return error.OutOfMemory },
+        .variable => |value| .{ .variable = allocator.dupe(u8, value) catch return error.OutOfMemory },
+        .integer => |value| .{ .integer = value },
+        .float => |value| .{ .float = value },
+        .compound => |compound| blk: {
+            const functor = allocator.dupe(u8, compound.functor) catch return error.OutOfMemory;
+            errdefer allocator.free(functor);
+            const args = allocator.alloc(Term, compound.args.len) catch return error.OutOfMemory;
+            var built: usize = 0;
+            errdefer {
+                for (args[0..built]) |arg| deinitOwnedTerm(allocator, arg);
+                allocator.free(args);
+            }
+            while (built < compound.args.len) : (built += 1) {
+                args[built] = try cloneOwnedTerm(allocator, compound.args[built]);
+            }
+            break :blk .{ .compound = .{ .functor = functor, .args = args } };
+        },
+        .list => |items| blk: {
+            const copy = allocator.alloc(Term, items.len) catch return error.OutOfMemory;
+            var built: usize = 0;
+            errdefer {
+                for (copy[0..built]) |item| deinitOwnedTerm(allocator, item);
+                allocator.free(copy);
+            }
+            while (built < items.len) : (built += 1) {
+                copy[built] = try cloneOwnedTerm(allocator, items[built]);
+            }
+            break :blk .{ .list = copy };
+        },
+    };
 }
 
 fn hasError(s: []const u8) bool {

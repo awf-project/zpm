@@ -3,9 +3,9 @@ const mcp = @import("mcp");
 const context = @import("context.zig");
 const engine_mod = @import("../prolog/engine.zig");
 const validation = @import("tool_validation");
-const clause_utils = @import("tool_clause_utils");
 const term_utils = @import("term_utils");
 const predicate_types = @import("tool_predicate_types");
+const predicate_inventory = @import("predicate_inventory.zig");
 
 const Engine = engine_mod.Engine;
 const Term = engine_mod.Term;
@@ -14,9 +14,14 @@ const MemoryRegistry = @import("../memory/registry.zig").MemoryRegistry;
 const RuleRef = predicate_types.RuleRef;
 const AssumptionRef = predicate_types.AssumptionRef;
 const CrossMemoryRef = predicate_types.CrossMemoryRef;
-const bodyContainsTarget = predicate_types.bodyContainsTarget;
-const detectCrossMemoryRefs = predicate_types.detectCrossMemoryRefs;
 const parseBoolArg = validation.parseBoolArg;
+
+const InventoryCollector = *const fn (
+    allocator: std.mem.Allocator,
+    memories: []const context.ResolvedMemory,
+    target_functor: []const u8,
+    target_arity: ?usize,
+) engine_mod.EngineError!predicate_inventory.PredicateInventory;
 
 pub fn tool(allocator: std.mem.Allocator) !mcp.tools.Tool {
     var schema = mcp.schema.InputSchemaBuilder.init(allocator);
@@ -43,142 +48,53 @@ pub fn tool(allocator: std.mem.Allocator) !mcp.tools.Tool {
     };
 }
 
-const CrossMemoryRefsCtx = struct {
-    functor: []const u8,
-    arity_arg: ?i64,
-    out: *std.ArrayList(CrossMemoryRef),
-
-    fn callback(
-        ctx_ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        body_term: Term,
-        head_str: []const u8,
-        body_str: []const u8,
-        memory_name: []const u8,
-    ) anyerror!void {
-        const ctx: *CrossMemoryRefsCtx = @ptrCast(@alignCast(ctx_ptr));
-        try detectCrossMemoryRefs(allocator, body_term, ctx.functor, ctx.arity_arg, head_str, body_str, memory_name, ctx.out);
-    }
-};
-
-fn collectCrossMemoryRefs(
-    allocator: std.mem.Allocator,
-    engine: *Engine,
-    functor: []const u8,
-    arity_arg: ?i64,
-    memory_name: []const u8,
-    out: *std.ArrayList(CrossMemoryRef),
-) !void {
-    var ctx = CrossMemoryRefsCtx{ .functor = functor, .arity_arg = arity_arg, .out = out };
-    enumeratePredicateBodies(allocator, engine, memory_name, .{
-        .ptr = @ptrCast(&ctx),
-        .callFn = CrossMemoryRefsCtx.callback,
-    });
-}
-
-/// Context struct for enumeratePredicateBodies callbacks.
-/// Each callback receives `(ctx, allocator, body_term, head_str, body_str, memory_name)`.
-/// `head_str` and `body_str` are caller-allocated; the callback must NOT free them.
-/// `enumeratePredicateBodies` frees them after the callback returns.
-const BodyCallbackCtx = struct {
-    ptr: *anyopaque,
-    callFn: *const fn (ctx_ptr: *anyopaque, allocator: std.mem.Allocator, body_term: Term, head_str: []const u8, body_str: []const u8, memory_name: []const u8) anyerror!void,
-
-    pub fn call(
-        self: BodyCallbackCtx,
-        allocator: std.mem.Allocator,
-        body_term: Term,
-        head_str: []const u8,
-        body_str: []const u8,
-        memory_name: []const u8,
-    ) !void {
-        return self.callFn(self.ptr, allocator, body_term, head_str, body_str, memory_name);
-    }
-};
-
-/// Shared enumeration loop: enumerate all user predicates in `memory_name`,
-/// skip builtins and hook predicates, and for each non-fact body invoke `cb`.
-/// `head_str` and `body_str` passed to `cb` are freed by this function after
-/// `cb` returns — callbacks must dupe them if they need to outlive the call.
-fn enumeratePredicateBodies(
-    allocator: std.mem.Allocator,
-    engine: *Engine,
-    memory_name: []const u8,
-    cb: BodyCallbackCtx,
-) void {
-    // The leading `mod:current_predicate(F/A)` scopes enumeration to `mod`.
-    // Use `isBuiltin` to filter system predicates instead of
-    // `predicate_property(H,dynamic)` (which under-reports user-declared
-    // dynamic predicates inside loaded modules).
-    const raw_preds_query = "current_predicate(F/A)";
-    const all_preds_query = allocator.dupe(u8, raw_preds_query) catch return;
-    defer allocator.free(all_preds_query);
-    var pred_result = engine.query(all_preds_query) catch return;
-    defer pred_result.deinit();
-
-    for (pred_result.solutions) |sol| {
-        const f_term = sol.bindings.get("F") orelse continue;
-        const a_term = sol.bindings.get("A") orelse continue;
-        const pred_name = switch (f_term) {
-            .atom => |s| s,
-            else => continue,
-        };
-        const pred_arity: i64 = switch (a_term) {
-            .integer => |i| i,
-            .atom => |s| std.fmt.parseInt(i64, s, 10) catch continue,
-            else => continue,
-        };
-        if (clause_utils.isBuiltin(pred_name)) continue;
-        if (std.mem.eql(u8, pred_name, "goal_expansion") or std.mem.eql(u8, pred_name, "term_expansion")) continue;
-
-        // Render Head pattern from name+arity directly (avoids a Trealla variable
-        // aliasing bug where `functor(H,F,A),clause(H,B)` leaks the query
-        // conjunction into B's variable positions).
-        const raw_clause_query = clause_utils.buildClauseQuery(allocator, pred_name, pred_arity, "Body") catch continue;
-        defer allocator.free(raw_clause_query);
-        const clause_query = allocator.dupe(u8, raw_clause_query) catch continue;
-        defer allocator.free(clause_query);
-
-        var clause_result = engine.query(clause_query) catch continue;
-        defer clause_result.deinit();
-
-        for (clause_result.solutions) |clause_sol| {
-            const body_term = clause_sol.bindings.get("Body") orelse continue;
-            switch (body_term) {
-                .atom => |s| if (std.mem.eql(u8, s, "true")) continue,
-                else => {},
-            }
-
-            const head_str = renderHeadPattern(allocator, pred_name, pred_arity) catch continue;
-            const body_str = term_utils.termToString(allocator, body_term) catch {
-                allocator.free(head_str);
-                continue;
-            };
-
-            cb.call(allocator, body_term, head_str, body_str, memory_name) catch {};
-            allocator.free(body_str);
-            allocator.free(head_str);
-        }
-    }
-}
-
-// Render a head display string `name(_,_,...)` from functor + arity. Used in
-// place of capturing Head via `functor/3` to avoid the Trealla variable-alias
-// bug that leaks the enclosing query conjunction into body bindings.
-fn renderHeadPattern(allocator: std.mem.Allocator, name: []const u8, arity: i64) ![]u8 {
-    if (arity <= 0) return allocator.dupe(u8, name);
+fn renderHeadPattern(allocator: std.mem.Allocator, head: Term) ![]u8 {
+    const descriptor = switch (head) {
+        .atom => |name| return allocator.dupe(u8, name),
+        .compound => |compound| .{ .name = compound.functor, .arity = compound.args.len },
+        .variable, .integer, .float, .list => return term_utils.termToString(allocator, head),
+    };
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
     const w = &aw.writer;
-    try w.writeAll(name);
+    try w.writeAll(descriptor.name);
     try w.writeByte('(');
-    var i: i64 = 0;
-    while (i < arity) : (i += 1) {
+    for (0..descriptor.arity) |i| {
         if (i > 0) try w.writeByte(',');
         try w.writeByte('_');
     }
     try w.writeByte(')');
     return aw.toOwnedSlice();
+}
+
+const RuleCandidate = struct {
+    identity_memory: []const u8,
+    identity_arity: usize,
+    kind: predicate_inventory.PredicateOccurrenceKind,
+    owner_memory: []const u8,
+    qualifier: ?[]const u8,
+    reference_count: usize,
+    head: []u8,
+    body: []u8,
+};
+
+fn optionalStringEqual(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+fn sameRule(candidate: RuleCandidate, other: RuleCandidate) bool {
+    return std.mem.eql(u8, candidate.owner_memory, other.owner_memory) and
+        std.mem.eql(u8, candidate.head, other.head) and
+        std.mem.eql(u8, candidate.body, other.body);
+}
+
+fn sameOccurrenceSignature(candidate: RuleCandidate, other: RuleCandidate) bool {
+    return candidate.kind == other.kind and
+        candidate.identity_arity == other.identity_arity and
+        candidate.reference_count == other.reference_count and
+        std.mem.eql(u8, candidate.identity_memory, other.identity_memory) and
+        optionalStringEqual(candidate.qualifier, other.qualifier);
 }
 
 fn sortCrossMemoryRefs(refs: []CrossMemoryRef) void {
@@ -195,347 +111,290 @@ fn sortCrossMemoryRefs(refs: []CrossMemoryRef) void {
     }.cmp);
 }
 
-pub fn handler(_: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, args: ?std.json.Value) mcp.tools.ToolError!mcp.tools.ToolResult {
+const FinderRequest = struct {
+    functor: []const u8,
+    arity: ?usize,
+    memory_name: []const u8,
+    is_all: bool,
+    include_cross_refs: bool,
+};
+
+fn parseRequest(args: ?std.json.Value) mcp.tools.ToolError!FinderRequest {
     if (args == null) return mcp.tools.ToolError.InvalidArguments;
 
     const obj = switch (args.?) {
-        .object => |o| o,
+        .object => |object| object,
         else => return mcp.tools.ToolError.InvalidArguments,
     };
-
-    const functor_val = obj.get("functor") orelse return mcp.tools.ToolError.InvalidArguments;
-    const functor = switch (functor_val) {
-        .string => |s| s,
+    const functor_value = obj.get("functor") orelse return mcp.tools.ToolError.InvalidArguments;
+    const functor = switch (functor_value) {
+        .string => |value| value,
         else => return mcp.tools.ToolError.InvalidArguments,
     };
-
     if (!validation.isValidAtomName(functor)) return mcp.tools.ToolError.InvalidArguments;
 
-    var arity_arg: ?i64 = null;
-    if (obj.get("arity")) |arity_val| {
-        const a = switch (arity_val) {
-            .integer => |i| i,
+    var arity: ?usize = null;
+    if (obj.get("arity")) |arity_value| {
+        const integer = switch (arity_value) {
+            .integer => |value| value,
             else => return mcp.tools.ToolError.InvalidArguments,
         };
-        if (a < 0) return mcp.tools.ToolError.InvalidArguments;
-        arity_arg = a;
+        arity = std.math.cast(usize, integer) orelse return mcp.tools.ToolError.InvalidArguments;
     }
 
     const memory_name = context.resolveMemoryName(args);
-    const include_cross_refs = parseBoolArg(obj, "include_cross_memory_refs", true);
+    return .{
+        .functor = functor,
+        .arity = arity,
+        .memory_name = memory_name,
+        .is_all = std.mem.eql(u8, memory_name, "__all__"),
+        .include_cross_refs = parseBoolArg(obj, "include_cross_memory_refs", true),
+    };
+}
 
-    const is_all = std.mem.eql(u8, memory_name, "__all__");
+const ResolvedMemorySet = struct {
+    mounted_names: [][]const u8 = &.{},
+    owns_mounted_names: bool = false,
+    memories: std.ArrayList(context.ResolvedMemory) = .empty,
 
-    if (!context.isDefaultMemory(memory_name) and !is_all) {
-        const reg = context.getMemoryRegistryAs(MemoryRegistry) orelse {
-            // NOTE: do NOT `defer allocator.free(msg)` here — `mcp.tools.errorResult`
-            // (see ~/.cache/zig/p/mcp-.../src/server/tools.zig:157) stores the slice
-            // by reference, not by copy. Freeing here would leave a dangling pointer
-            // in the returned ToolResult. The caller's allocator (typically an arena
-            // or the request-scope allocator) is responsible for lifetime.
-            const msg = try allocator.print("Memory not mounted: {s}", .{memory_name});
-            return mcp.tools.errorResult(allocator, msg) catch return mcp.tools.ToolError.OutOfMemory;
-        };
-        if (reg.getMounted(memory_name) == null) {
-            const msg = try allocator.print("Memory not mounted: {s}", .{memory_name});
-            return mcp.tools.errorResult(allocator, msg) catch return mcp.tools.ToolError.OutOfMemory;
+    fn deinit(self: *ResolvedMemorySet, allocator: std.mem.Allocator) void {
+        if (self.owns_mounted_names) {
+            for (self.mounted_names) |name| allocator.free(name);
+            allocator.free(self.mounted_names);
         }
+        self.memories.deinit(allocator);
+    }
+};
+
+const MemoryResolutionError = error{
+    OutOfMemory,
+    MemoryNotMounted,
+    EngineUnavailable,
+};
+
+fn resolveMemories(
+    allocator: std.mem.Allocator,
+    request: FinderRequest,
+) MemoryResolutionError!ResolvedMemorySet {
+    var resolved: ResolvedMemorySet = .{};
+    errdefer resolved.deinit(allocator);
+
+    if (!context.isDefaultMemory(request.memory_name) and !request.is_all) {
+        const is_mounted = if (context.getMemoryRegistryAs(MemoryRegistry)) |registry|
+            registry.getMounted(request.memory_name) != null
+        else
+            false;
+        if (!is_mounted) return error.MemoryNotMounted;
     }
 
-    // Backs the single-memory path. For `__all__`, the loop below resolves each
-    // segment's own engine instead. Facts and their tms_justification/2 records
-    // live unqualified in per-segment engines (B001, zpm #54; ADR-0006).
-    const engine = context.getEngineForMemory(if (is_all) context.default_memory_name else memory_name) orelse
-        return mcp.tools.errorResult(allocator, "Prolog engine is not initialized") catch return mcp.tools.ToolError.OutOfMemory;
+    const selected_engine = context.getEngineForMemory(if (request.is_all) context.default_memory_name else request.memory_name) orelse
+        return error.EngineUnavailable;
+
+    if (request.is_all) {
+        if (context.getMemoryRegistryAs(MemoryRegistry)) |registry| {
+            resolved.mounted_names = registry.listMounted(allocator) catch return error.OutOfMemory;
+            resolved.owns_mounted_names = true;
+        }
+
+        var includes_default = false;
+        for (resolved.mounted_names) |name| {
+            if (context.isDefaultMemory(name)) {
+                includes_default = true;
+                break;
+            }
+        }
+        if (!includes_default) {
+            resolved.memories.append(allocator, .{
+                .memory_name = context.default_memory_name,
+                .pm = null,
+                .engine = selected_engine,
+            }) catch return error.OutOfMemory;
+        }
+        for (resolved.mounted_names) |name| {
+            const engine = context.getEngineForMemory(name) orelse continue;
+            resolved.memories.append(allocator, .{
+                .memory_name = name,
+                .pm = null,
+                .engine = engine,
+            }) catch return error.OutOfMemory;
+        }
+    } else {
+        resolved.memories.append(allocator, .{
+            .memory_name = request.memory_name,
+            .pm = null,
+            .engine = selected_engine,
+        }) catch return error.OutOfMemory;
+    }
+    return resolved;
+}
+
+fn projectInventoryResponse(
+    allocator: std.mem.Allocator,
+    request: FinderRequest,
+    inventory: *const predicate_inventory.PredicateInventory,
+) mcp.tools.ToolError!mcp.tools.ToolResult {
+    var rule_candidates: std.ArrayList(RuleCandidate) = .empty;
+    defer {
+        for (rule_candidates.items) |candidate| {
+            allocator.free(candidate.head);
+            allocator.free(candidate.body);
+        }
+        rule_candidates.deinit(allocator);
+    }
+
+    var direct_facts_count: usize = 0;
+    for (inventory.occurrences) |occurrence| switch (occurrence.kind) {
+        .fact => direct_facts_count += occurrence.reference_count,
+        .rule_body, .qualified_reference => {
+            const body = occurrence.body orelse continue;
+            const head_text = renderHeadPattern(allocator, occurrence.head) catch
+                return mcp.tools.ToolError.OutOfMemory;
+            errdefer allocator.free(head_text);
+            const body_text = term_utils.termToString(allocator, body) catch
+                return mcp.tools.ToolError.OutOfMemory;
+            errdefer allocator.free(body_text);
+            rule_candidates.append(allocator, .{
+                .identity_memory = occurrence.identity.memory,
+                .identity_arity = occurrence.identity.arity,
+                .kind = occurrence.kind,
+                .owner_memory = occurrence.owner_memory,
+                .qualifier = occurrence.qualifier,
+                .reference_count = occurrence.reference_count,
+                .head = head_text,
+                .body = body_text,
+            }) catch return mcp.tools.ToolError.OutOfMemory;
+        },
+        .rule_head, .assumption_justification => {},
+    };
 
     var rules: std.ArrayList(RuleRef) = .empty;
-    defer {
-        for (rules.items) |r| {
-            allocator.free(r.head);
-            allocator.free(r.body);
-            allocator.free(r.memory);
+    defer rules.deinit(allocator);
+    // Inventory rows are grouped by effective qualifier, while this public
+    // response has one rule row per physical clause. The per-signature ordinal
+    // collapses qualifier groups without collapsing duplicate physical clauses.
+    for (rule_candidates.items, 0..) |candidate, index| {
+        var duplicate_index: usize = 0;
+        for (rule_candidates.items[0..index]) |previous| {
+            if (sameRule(candidate, previous) and sameOccurrenceSignature(candidate, previous)) {
+                duplicate_index += 1;
+            }
         }
-        rules.deinit(allocator);
-    }
 
-    var cross_refs: std.ArrayList(CrossMemoryRef) = .empty;
-    defer {
-        for (cross_refs.items) |r| {
-            allocator.free(r.head);
-            allocator.free(r.body);
-            allocator.free(r.memory);
-            allocator.free(r.qualifier);
+        var emitted_count: usize = 0;
+        for (rules.items) |rule| {
+            if (std.mem.eql(u8, candidate.owner_memory, rule.memory) and
+                std.mem.eql(u8, candidate.head, rule.head) and
+                std.mem.eql(u8, candidate.body, rule.body))
+            {
+                emitted_count += 1;
+            }
         }
-        cross_refs.deinit(allocator);
+        if (emitted_count <= duplicate_index) {
+            rules.append(allocator, .{
+                .head = candidate.head,
+                .body = candidate.body,
+                .memory = candidate.owner_memory,
+            }) catch return mcp.tools.ToolError.OutOfMemory;
+        }
     }
 
     var assumption_refs: std.ArrayList(AssumptionRef) = .empty;
     defer {
-        for (assumption_refs.items) |r| {
-            allocator.free(r.assumption);
-            allocator.free(r.fact);
-            allocator.free(r.memory);
-        }
+        for (assumption_refs.items) |reference| allocator.free(reference.fact);
         assumption_refs.deinit(allocator);
     }
-
-    var direct_facts_total: usize = 0;
-
-    if (is_all) {
-        var mounted_names: [][]const u8 = &.{};
-        var mounted_names_owned = false;
-        defer {
-            if (mounted_names_owned) {
-                for (mounted_names) |n| allocator.free(n);
-                allocator.free(mounted_names);
-            }
+    for (inventory.occurrences) |occurrence| {
+        if (occurrence.kind != .assumption_justification) continue;
+        const assumption_name = occurrence.assumption_name orelse continue;
+        var remaining = occurrence.reference_count;
+        while (remaining > 0) : (remaining -= 1) {
+            const fact_text = term_utils.termToString(allocator, occurrence.head) catch
+                return mcp.tools.ToolError.OutOfMemory;
+            errdefer allocator.free(fact_text);
+            assumption_refs.append(allocator, .{
+                .assumption = assumption_name,
+                .fact = fact_text,
+                .memory = occurrence.owner_memory,
+            }) catch return mcp.tools.ToolError.OutOfMemory;
         }
+    }
 
-        if (context.getMemoryRegistryAs(MemoryRegistry)) |reg| {
-            if (reg.listMounted(allocator)) |names| {
-                mounted_names = names;
-                mounted_names_owned = true;
-            } else |_| {}
+    var cross_refs: std.ArrayList(CrossMemoryRef) = .empty;
+    defer {
+        for (cross_refs.items) |reference| {
+            allocator.free(reference.head);
+            allocator.free(reference.body);
         }
-
-        var segments: std.ArrayList([]const u8) = .empty;
-        defer segments.deinit(allocator);
-
-        var default_in_mounts = false;
-        for (mounted_names) |n| {
-            if (context.isDefaultMemory(n)) {
-                default_in_mounts = true;
-                break;
-            }
+        cross_refs.deinit(allocator);
+    }
+    if (request.include_cross_refs) {
+        for (inventory.occurrences) |occurrence| {
+            if (occurrence.kind != .qualified_reference) continue;
+            const qualifier = occurrence.qualifier orelse continue;
+            const body = occurrence.body orelse continue;
+            const head_text = renderHeadPattern(allocator, occurrence.head) catch
+                return mcp.tools.ToolError.OutOfMemory;
+            errdefer allocator.free(head_text);
+            const body_text = term_utils.termToString(allocator, body) catch
+                return mcp.tools.ToolError.OutOfMemory;
+            errdefer allocator.free(body_text);
+            cross_refs.append(allocator, .{
+                .head = head_text,
+                .body = body_text,
+                .memory = occurrence.owner_memory,
+                .qualifier = qualifier,
+            }) catch return mcp.tools.ToolError.OutOfMemory;
         }
-        if (!default_in_mounts) {
-            segments.append(allocator, context.default_memory_name) catch {};
-        }
-        for (mounted_names) |n| {
-            segments.append(allocator, n) catch {};
-        }
-
-        for (segments.items) |seg| {
-            // Each segment is backed by its own engine; facts AND their
-            // tms_justification/2 records are stored unqualified there
-            // (B001 / zpm #54; per-segment isolation per ADR-0006). Skip a
-            // segment whose engine cannot be resolved rather than silently
-            // scanning the wrong engine.
-            const seg_engine = context.getEngineForMemory(seg) orelse continue;
-            collectRules(allocator, seg_engine, functor, arity_arg, seg, &rules) catch {};
-            direct_facts_total += countDirectFacts(allocator, seg_engine, functor, arity_arg, seg) catch 0;
-            collectCrossMemoryRefs(allocator, seg_engine, functor, arity_arg, seg, &cross_refs) catch {};
-
-            // Assumptions live in the same per-segment engine as their facts.
-            if (collectAssumptionRefs(allocator, seg_engine, functor, arity_arg, seg)) |seg_refs| {
-                defer allocator.free(seg_refs);
-                for (seg_refs) |r| {
-                    assumption_refs.append(allocator, r) catch {
-                        allocator.free(r.assumption);
-                        allocator.free(r.fact);
-                        allocator.free(r.memory);
-                    };
-                }
-            } else |_| {}
-        }
-    } else {
-        collectRules(allocator, engine, functor, arity_arg, memory_name, &rules) catch {};
-        direct_facts_total = countDirectFacts(allocator, engine, functor, arity_arg, memory_name) catch 0;
-
-        if (collectAssumptionRefs(allocator, engine, functor, arity_arg, memory_name)) |seg_refs| {
-            defer allocator.free(seg_refs);
-            for (seg_refs) |r| {
-                assumption_refs.append(allocator, r) catch {
-                    allocator.free(r.assumption);
-                    allocator.free(r.fact);
-                    allocator.free(r.memory);
-                };
-            }
-        } else |_| {}
-
-        collectCrossMemoryRefs(allocator, engine, functor, arity_arg, memory_name, &cross_refs) catch {};
     }
 
     sortRules(rules.items);
     sortAssumptionRefs(assumption_refs.items);
+    sortCrossMemoryRefs(cross_refs.items);
 
-    if (!include_cross_refs) {
-        for (cross_refs.items) |r| {
-            allocator.free(r.head);
-            allocator.free(r.body);
-            allocator.free(r.memory);
-            allocator.free(r.qualifier);
-        }
-        cross_refs.clearRetainingCapacity();
-    } else {
-        sortCrossMemoryRefs(cross_refs.items);
-    }
-
-    const response_memory = if (is_all) "__all__" else memory_name;
-
-    const json = buildJson(allocator, functor, arity_arg, response_memory, rules.items, direct_facts_total, assumption_refs.items, cross_refs.items) catch return mcp.tools.ToolError.OutOfMemory;
+    const json = buildJson(
+        allocator,
+        request.functor,
+        if (request.arity) |value| @intCast(value) else null,
+        if (request.is_all) "__all__" else request.memory_name,
+        rules.items,
+        direct_facts_count,
+        assumption_refs.items,
+        cross_refs.items,
+    ) catch return mcp.tools.ToolError.OutOfMemory;
     defer allocator.free(json);
-
     return mcp.tools.textResult(allocator, json) catch return mcp.tools.ToolError.OutOfMemory;
 }
 
-fn countDirectFacts(
+fn handlerCore(
     allocator: std.mem.Allocator,
-    engine: *Engine,
-    functor: []const u8,
-    arity_arg: ?i64,
-    memory_name: []const u8,
-) !usize {
-    _ = memory_name; // per-segment engine: clauses are unqualified
-    if (arity_arg) |arity| {
-        const raw_query = clause_utils.buildClauseQuery(allocator, functor, arity, "true") catch return 0;
-        defer allocator.free(raw_query);
-        const clause_query = allocator.dupe(u8, raw_query) catch return 0;
-        defer allocator.free(clause_query);
-        var result = engine.query(clause_query) catch return 0;
-        defer result.deinit();
-        return result.solutions.len;
-    }
+    args: ?std.json.Value,
+    inventory_collector: InventoryCollector,
+) mcp.tools.ToolError!mcp.tools.ToolResult {
+    const request = try parseRequest(args);
+    var resolved = resolveMemories(allocator, request) catch |err| switch (err) {
+        error.OutOfMemory => return mcp.tools.ToolError.OutOfMemory,
+        error.MemoryNotMounted => {
+            const message = allocator.print("Memory not mounted: {s}", .{request.memory_name}) catch
+                return mcp.tools.ToolError.OutOfMemory;
+            defer allocator.free(message);
+            return mcp.tools.errorResult(allocator, message) catch return mcp.tools.ToolError.OutOfMemory;
+        },
+        error.EngineUnavailable => return mcp.tools.errorResult(allocator, "Prolog engine is not initialized") catch
+            return mcp.tools.ToolError.OutOfMemory,
+    };
+    defer resolved.deinit(allocator);
 
-    // Prolog allows same-named predicates at different arities; aggregate all of them.
-    const raw_arities_query = try allocator.print(
-        "current_predicate({s}/A)",
-        .{functor},
-    );
-    defer allocator.free(raw_arities_query);
-    const all_arities_query = allocator.dupe(u8, raw_arities_query) catch return 0;
-    defer allocator.free(all_arities_query);
+    var inventory = inventory_collector(allocator, resolved.memories.items, request.functor, request.arity) catch |err| switch (err) {
+        error.OutOfMemory => return mcp.tools.ToolError.OutOfMemory,
+        else => return mcp.tools.ToolError.ExecutionFailed,
+    };
+    defer inventory.deinit(allocator);
 
-    var pred_result = engine.query(all_arities_query) catch return 0;
-    defer pred_result.deinit();
-
-    var total: usize = 0;
-    for (pred_result.solutions) |sol| {
-        const a_term = sol.bindings.get("A") orelse continue;
-        const arity: i64 = switch (a_term) {
-            .integer => |i| i,
-            .atom => |s| std.fmt.parseInt(i64, s, 10) catch continue,
-            else => continue,
-        };
-        const raw_clause_query = clause_utils.buildClauseQuery(allocator, functor, arity, "true") catch continue;
-        defer allocator.free(raw_clause_query);
-        const clause_query = allocator.dupe(u8, raw_clause_query) catch continue;
-        defer allocator.free(clause_query);
-        var result = engine.query(clause_query) catch continue;
-        defer result.deinit();
-        total += result.solutions.len;
-    }
-    return total;
+    return projectInventoryResponse(allocator, request, &inventory);
 }
 
-const CollectRulesCtx = struct {
-    functor: []const u8,
-    arity_arg: ?i64,
-    rules: *std.ArrayList(RuleRef),
-
-    fn callback(
-        ctx_ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        body_term: Term,
-        head_str: []const u8,
-        body_str: []const u8,
-        memory_name: []const u8,
-    ) anyerror!void {
-        const ctx: *CollectRulesCtx = @ptrCast(@alignCast(ctx_ptr));
-        if (!bodyContainsTarget(body_term, ctx.functor, ctx.arity_arg)) return;
-
-        const head_copy = try allocator.dupe(u8, head_str);
-        errdefer allocator.free(head_copy);
-        const body_copy = try allocator.dupe(u8, body_str);
-        errdefer allocator.free(body_copy);
-        const mem_copy = try allocator.dupe(u8, memory_name);
-        errdefer allocator.free(mem_copy);
-
-        try ctx.rules.append(allocator, .{
-            .head = head_copy,
-            .body = body_copy,
-            .memory = mem_copy,
-        });
-    }
-};
-
-fn collectRules(
-    allocator: std.mem.Allocator,
-    engine: *Engine,
-    functor: []const u8,
-    arity_arg: ?i64,
-    memory_name: []const u8,
-    rules: *std.ArrayList(RuleRef),
-) !void {
-    var ctx = CollectRulesCtx{ .functor = functor, .arity_arg = arity_arg, .rules = rules };
-    enumeratePredicateBodies(allocator, engine, memory_name, .{
-        .ptr = @ptrCast(&ctx),
-        .callFn = CollectRulesCtx.callback,
-    });
-}
-
-fn collectAssumptionRefs(
-    allocator: std.mem.Allocator,
-    engine: *Engine,
-    functor: []const u8,
-    arity_opt: ?i64,
-    memory_name: []const u8,
-) ![]AssumptionRef {
-    var refs: std.ArrayList(AssumptionRef) = .empty;
-    errdefer {
-        for (refs.items) |r| {
-            allocator.free(r.assumption);
-            allocator.free(r.fact);
-            allocator.free(r.memory);
-        }
-        refs.deinit(allocator);
-    }
-
-    const qualified = allocator.dupe(u8, "tms_justification(F, Name)") catch return refs.toOwnedSlice(allocator);
-    defer allocator.free(qualified);
-    var qr = engine.query(qualified) catch return refs.toOwnedSlice(allocator);
-    defer qr.deinit();
-
-    for (qr.solutions) |sol| {
-        const f_term = sol.bindings.get("F") orelse continue;
-        const name_term = sol.bindings.get("Name") orelse continue;
-
-        const matches = switch (f_term) {
-            .atom => |s| std.mem.eql(u8, s, functor) and (arity_opt == null or arity_opt.? == 0),
-            .compound => |c| std.mem.eql(u8, c.functor, functor) and (arity_opt == null or arity_opt.? == @as(i64, @intCast(c.args.len))),
-            else => false,
-        };
-        if (!matches) continue;
-
-        const assumption_name = switch (name_term) {
-            .atom => |s| s,
-            else => continue,
-        };
-
-        const fact_str = term_utils.termToString(allocator, f_term) catch continue;
-        const assumption_str = allocator.dupe(u8, assumption_name) catch {
-            allocator.free(fact_str);
-            continue;
-        };
-        const mem_str = allocator.dupe(u8, memory_name) catch {
-            allocator.free(fact_str);
-            allocator.free(assumption_str);
-            continue;
-        };
-
-        refs.append(allocator, .{
-            .assumption = assumption_str,
-            .fact = fact_str,
-            .memory = mem_str,
-        }) catch {
-            allocator.free(fact_str);
-            allocator.free(assumption_str);
-            allocator.free(mem_str);
-            return error.OutOfMemory;
-        };
-    }
-
-    return refs.toOwnedSlice(allocator);
+pub fn handler(_: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, args: ?std.json.Value) mcp.tools.ToolError!mcp.tools.ToolResult {
+    return handlerCore(allocator, args, predicate_inventory.collectPredicateInventory);
 }
 
 fn sortAssumptionRefs(refs: []AssumptionRef) void {
@@ -662,6 +521,9 @@ test "tool schema declares functor as required string property" {
 test "handler returns InvalidArguments when args are null" {
     const result = handler(null, std.testing.io, std.testing.allocator, null);
     try std.testing.expectError(mcp.tools.ToolError.InvalidArguments, result);
+
+    const non_object = handler(null, std.testing.io, std.testing.allocator, .{ .bool = true });
+    try std.testing.expectError(mcp.tools.ToolError.InvalidArguments, non_object);
 }
 
 test "handler returns InvalidArguments when functor key is missing" {
@@ -701,6 +563,12 @@ test "handler returns InvalidArguments when arity is negative" {
 
     const result = handler(null, std.testing.io, allocator, args);
     try std.testing.expectError(mcp.tools.ToolError.InvalidArguments, result);
+
+    if (comptime std.math.maxInt(usize) < std.math.maxInt(i64)) {
+        try obj.put(allocator, "arity", .{ .integer = @as(i64, std.math.maxInt(usize)) + 1 });
+        const too_large = handler(null, std.testing.io, allocator, args);
+        try std.testing.expectError(mcp.tools.ToolError.InvalidArguments, too_large);
+    }
 }
 
 test "handler returns InvalidArguments when functor fails validation" {
@@ -1136,7 +1004,73 @@ test "rules array is lexicographically sorted by memory, head, body" {
     try std.testing.expect(m_idx < z_idx);
 }
 
-test "handler returns error result with Memory not mounted when memory names unknown segment" {
+fn deinitTestToolResult(allocator: std.mem.Allocator, result: *mcp.tools.ToolResult) void {
+    if (result.structuredContent) |*structured| switch (structured.*) {
+        .object => |*object| object.deinit(allocator),
+        else => {},
+    };
+    for (result.content) |content| switch (content) {
+        .text => |text| allocator.free(text.text),
+        else => {},
+    };
+    allocator.free(result.content);
+}
+
+fn expectUnknownMemoryError(allocator: std.mem.Allocator) !void {
+    var obj: std.json.ObjectMap = .{};
+    defer obj.deinit(allocator);
+    try obj.put(allocator, "functor", .{ .string = "test" });
+    try obj.put(allocator, "memory", .{ .string = "unknown_segment" });
+
+    var result = try handler(null, std.testing.io, allocator, .{ .object = obj });
+    defer deinitTestToolResult(allocator, &result);
+    try std.testing.expect(result.is_error);
+    try std.testing.expectEqualStrings("Memory not mounted: unknown_segment", result.content[0].text.text);
+}
+
+test "handler returns exact Memory not mounted error with absent or empty registry" {
+    const allocator = std.testing.allocator;
+
+    const engine = try Engine.init(.{}, std.testing.io);
+    defer engine.deinit();
+    context.setEngine(engine);
+    defer context.clearEngine();
+
+    context.clearMemoryRegistry();
+    try expectUnknownMemoryError(allocator);
+
+    var registry = MemoryRegistry.init(allocator);
+    defer registry.deinit();
+    context.setMemoryRegistry(@ptrCast(&registry));
+    defer context.clearMemoryRegistry();
+    try expectUnknownMemoryError(allocator);
+}
+
+fn emptyInventory(allocator: std.mem.Allocator) engine_mod.EngineError!predicate_inventory.PredicateInventory {
+    return .{ .occurrences = allocator.alloc(predicate_inventory.PredicateOccurrence, 0) catch return error.OutOfMemory };
+}
+
+fn collectWithOmittedArity(
+    allocator: std.mem.Allocator,
+    _: []const context.ResolvedMemory,
+    _: []const u8,
+    arity: ?usize,
+) engine_mod.EngineError!predicate_inventory.PredicateInventory {
+    if (arity != null) return error.InvalidJson;
+    return emptyInventory(allocator);
+}
+
+fn collectWithZeroArity(
+    allocator: std.mem.Allocator,
+    _: []const context.ResolvedMemory,
+    _: []const u8,
+    arity: ?usize,
+) engine_mod.EngineError!predicate_inventory.PredicateInventory {
+    if (arity == null or arity.? != 0) return error.InvalidJson;
+    return emptyInventory(allocator);
+}
+
+test "predicate reference discovery passes omitted and zero arity to inventory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -1145,17 +1079,97 @@ test "handler returns error result with Memory not mounted when memory names unk
     defer engine.deinit();
     context.setEngine(engine);
     defer context.clearEngine();
-    context.clearMemoryRegistry();
+
+    var omitted_obj: std.json.ObjectMap = .{};
+    try omitted_obj.put(allocator, "functor", .{ .string = "target" });
+    const omitted = try handlerCore(allocator, .{ .object = omitted_obj }, collectWithOmittedArity);
+    try std.testing.expect(!omitted.is_error);
+
+    var zero_obj: std.json.ObjectMap = .{};
+    try zero_obj.put(allocator, "functor", .{ .string = "target" });
+    try zero_obj.put(allocator, "arity", .{ .integer = 0 });
+    const zero = try handlerCore(allocator, .{ .object = zero_obj }, collectWithZeroArity);
+    try std.testing.expect(!zero.is_error);
+}
+
+fn collectOwnedThenFail(
+    allocator: std.mem.Allocator,
+    memories: []const context.ResolvedMemory,
+    target_functor: []const u8,
+    target_arity: ?usize,
+    failure: engine_mod.EngineError,
+) engine_mod.EngineError!predicate_inventory.PredicateInventory {
+    if (memories.len == 0) return error.InvalidJson;
+    var owned = try predicate_inventory.collectPredicateInventory(
+        allocator,
+        memories[0..1],
+        target_functor,
+        target_arity,
+    );
+    defer owned.deinit(allocator);
+    if (owned.occurrences.len == 0) return error.InvalidJson;
+    return failure;
+}
+
+fn collectThenQueryFailed(
+    allocator: std.mem.Allocator,
+    memories: []const context.ResolvedMemory,
+    target_functor: []const u8,
+    target_arity: ?usize,
+) engine_mod.EngineError!predicate_inventory.PredicateInventory {
+    return collectOwnedThenFail(allocator, memories, target_functor, target_arity, error.QueryFailed);
+}
+
+fn collectThenTimeout(
+    allocator: std.mem.Allocator,
+    memories: []const context.ResolvedMemory,
+    target_functor: []const u8,
+    target_arity: ?usize,
+) engine_mod.EngineError!predicate_inventory.PredicateInventory {
+    return collectOwnedThenFail(allocator, memories, target_functor, target_arity, error.Timeout);
+}
+
+fn collectThenInvalidJson(
+    allocator: std.mem.Allocator,
+    memories: []const context.ResolvedMemory,
+    target_functor: []const u8,
+    target_arity: ?usize,
+) engine_mod.EngineError!predicate_inventory.PredicateInventory {
+    return collectOwnedThenFail(allocator, memories, target_functor, target_arity, error.InvalidJson);
+}
+
+fn collectThenOutOfMemory(
+    allocator: std.mem.Allocator,
+    memories: []const context.ResolvedMemory,
+    target_functor: []const u8,
+    target_arity: ?usize,
+) engine_mod.EngineError!predicate_inventory.PredicateInventory {
+    return collectOwnedThenFail(allocator, memories, target_functor, target_arity, error.OutOfMemory);
+}
+
+test "predicate reference discovery maps inventory failures without partial response" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const engine = try Engine.init(.{}, std.testing.io);
+    defer engine.deinit();
+    try engine.assertFact("owned(alpha).");
+    context.setEngine(engine);
+    defer context.clearEngine();
 
     var obj: std.json.ObjectMap = .{};
-    try obj.put(allocator, "functor", .{ .string = "test" });
-    try obj.put(allocator, "memory", .{ .string = "unknown_segment" });
+    try obj.put(allocator, "functor", .{ .string = "owned" });
+    try obj.put(allocator, "arity", .{ .integer = 1 });
     const args = std.json.Value{ .object = obj };
 
-    const result = try handler(null, std.testing.io, allocator, args);
-    try std.testing.expect(result.is_error);
-    const text = result.content[0].text.text;
-    try std.testing.expect(std.mem.indexOf(u8, text, "Memory not mounted") != null);
+    inline for (.{ collectThenQueryFailed, collectThenTimeout, collectThenInvalidJson }) |collector| {
+        const result = handlerCore(allocator, args, collector);
+        try std.testing.expectError(mcp.tools.ToolError.ExecutionFailed, result);
+    }
+
+    const allocation_failure = handlerCore(allocator, args, collectThenOutOfMemory);
+    try std.testing.expectError(mcp.tools.ToolError.OutOfMemory, allocation_failure);
 }
 
 test "handler returns empty facts_referenced_in_assumptions when no tms_justification facts exist" {
@@ -1314,7 +1328,7 @@ test "handler with rule stale(F) :- tasks:task_status(F, blocked) in default mem
     const text = result.content[0].text.text;
 
     // Trealla does not preserve source variable names (`F` becomes `_<N>` or
-    // `_` per arity-pattern); we render Head from name+arity as `name(_,...)`.
+    // `_` per arity-pattern); we render Head from name and arity with placeholders.
     try std.testing.expect(std.mem.indexOf(u8, text, "\"cross_memory_refs\":[") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\"head\":\"stale(_)\"") != null);
     // `memory` is the owning segment (default — where the rule lives).
@@ -1613,6 +1627,8 @@ test "handler with include_cross_memory_refs: false under memory: \"__all__\" st
 
     try engine.assert("rule1(X) :- target(X, a)");
     try engine.assertFact("target(f, 1)");
+    var justification = try engine.query("assertz(tms_justification(target(f, 1), all_memory_assumption))");
+    defer justification.deinit();
 
     var obj: std.json.ObjectMap = .{};
     try obj.put(allocator, "functor", .{ .string = "target" });
@@ -1626,8 +1642,14 @@ test "handler with include_cross_memory_refs: false under memory: \"__all__\" st
     const text = result.content[0].text.text;
 
     try std.testing.expect(std.mem.indexOf(u8, text, "\"cross_memory_refs\":[]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "\"rules\":[") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "\"direct_facts_count\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"head\":\"rule1(_)\"") != null);
+    // Trealla assigns internal variable names, so verify the stable rule shape
+    // without depending on the generated suffix.
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"body\":\"target(_") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, ", a)\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"direct_facts_count\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"assumption\":\"all_memory_assumption\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"fact\":\"target(f, 1)\"") != null);
 }
 
 // Regression test for Bug 1: Trealla wraps module-qualified calls with `user:`
@@ -1644,12 +1666,10 @@ test "cross_memory_refs emits exactly one entry per qualifier, no spurious user:
     context.setEngine(engine);
     defer context.clearEngine();
 
-    // A rule in the default module with a cross-memory call. Trealla will
-    // internally represent `mymod:task_status(X, done)` as
-    // `:(user, :(mymod, task_status(X, done)))`. Without the user-skip fix,
-    // detectCrossMemoryRefs would emit two entries: one with qualifier "user"
-    // and one with qualifier "mymod".
-    try engine.assert("check_done(X) :- mymod:task_status(X, done)");
+    // A rule in the default module with repeated calls beneath one qualifier.
+    // Trealla adds a synthetic outer `user:` wrapper, while the inventory
+    // groups both matching calls into one physical-clause/qualifier occurrence.
+    try engine.assert("check_done(X, Y) :- mymod:(task_status(X, done), task_status(Y, done))");
 
     var obj: std.json.ObjectMap = .{};
     try obj.put(allocator, "functor", .{ .string = "task_status" });

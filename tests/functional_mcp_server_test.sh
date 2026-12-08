@@ -1,12 +1,25 @@
 #!/usr/bin/env bash
-# Feature: B005
-# Features: F001-F012, F016
+
 # Functional tests for MCP server end-to-end protocol communication.
 # Validates: server discovery, tools/list discovery, tools/call dispatch, error handling, graceful shutdown.
 . "$(dirname "$0")/test_helpers.sh"
 
 BINARY="$(cd "$(dirname "${1:-zig-out/bin/zpm}")" && pwd)/$(basename "${1:-zig-out/bin/zpm}")"
 TIMEOUT=5
+
+assert_scenario_discovered "$0" "rename predicate through MCP preserves logical behavior"
+assert_scenario_discovered "$0" "dry-run predicate rename leaves knowledge unchanged"
+assert_scenario_discovered "$0" "cross-memory predicate rename reports and preserves read-only references"
+assert_scenario_discovered "$0" "predicate rename rollback preserves all memories after persistence failure"
+assert_scenario_discovered "$0" "predicate rename startup recovers incomplete prepared transaction"
+assert_scenario_discovered "$0" "predicate rename rejects an existing destination through MCP"
+assert_scenario_discovered "$0" "predicate rename requires arity for ambiguous functors through MCP"
+assert_scenario_discovered "$0" "predicate rename rejects protected operators through MCP"
+assert_scenario_discovered "$0" "predicate rename reports read-only target through MCP"
+assert_scenario_discovered "$0" "predicate rename warns when propagation is disabled through MCP"
+assert_scenario_discovered "$0" "predicate rename rejects invalid arguments through MCP without mutation"
+assert_scenario_discovered "$0" "overlapping predicate renames refresh stale processes and serialize"
+assert_true "scenario discovery selects at least one required scenario" test "$DISCOVERED_SCENARIO_COUNT" -gt 0
 
 # --- Test 1: Server discovery returns correct server info ---
 echo "Test: Server discovery"
@@ -953,7 +966,10 @@ rm -rf "$SYNERR_DIR"
 echo "Test: zpm serve with read-only .zpm/data/ runs in degraded mode (US2)"
 DEGRADED_DIR=$(mktemp -d)
 mkdir -p "$DEGRADED_DIR/.zpm/data" "$DEGRADED_DIR/.zpm/kb"
-chmod -w "$DEGRADED_DIR/.zpm/data"
+# A directory at the WAL path is a deterministic write-unavailable fixture,
+# including when the suite runs as root.  The data directory itself stays
+# writable so the transaction coordinator can still provide its lock/state.
+mkdir "$DEGRADED_DIR/.zpm/data/journal.wal"
 DEGRADED_INPUT="${DISCOVER_REQ}
 {\"jsonrpc\":\"2.0\",\"id\":400,\"method\":\"tools/call\",\"params\":{\"name\":\"get_persistence_status\",\"arguments\":{}}}
 "
@@ -963,7 +979,6 @@ DEGRADED_STATUS_LINE=$(echo "$DEGRADED_RESPONSE" | grep '"id":400')
 assert_contains "degraded mode: MCP discovery succeeds" "$DEGRADED_DISCOVER_LINE" '"name":"zpm"'
 assert_contains "degraded mode: get_persistence_status returns success" "$DEGRADED_STATUS_LINE" '"isError":false'
 assert_contains "degraded mode: persistence status is degraded" "$DEGRADED_STATUS_LINE" 'degraded'
-chmod +w "$DEGRADED_DIR/.zpm/data"
 rm -rf "$DEGRADED_DIR"
 
 # --- Test: missing .zpm/data/ and .zpm/kb/ are auto-created on serve startup (T016/US3) ---
@@ -2016,99 +2031,425 @@ FIND_REF_MISSING_LINE=$(echo "$RESPONSE" | grep '"id":2503')
 
 assert_contains "find_predicate_references missing functor returns isError true" "$FIND_REF_MISSING_LINE" '"isError":true'
 
-# === F025: rename_predicate ===
+rename_response_for_id() {
+    jq -c --argjson request_id "$2" 'select(.id == $request_id)' <<< "$1"
+}
 
-# --- Test: rename_predicate single-memory happy path (F025/US1) ---
-echo "Test: rename_predicate single-memory happy path"
-RENAME_HAPPY_INPUT="{\"jsonrpc\":\"2.0\",\"id\":2600,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"task_status(f001, done)\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2601,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"task_status(f002, pending)\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2602,\"method\":\"tools/call\",\"params\":{\"name\":\"define_rule\",\"arguments\":{\"head\":\"is_resolved(F)\",\"body\":\"task_status(F, done)\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2603,\"method\":\"tools/call\",\"params\":{\"name\":\"rename_predicate\",\"arguments\":{\"old_functor\":\"task_status\",\"new_functor\":\"feature_status\",\"arity\":2}}}
-{\"jsonrpc\":\"2.0\",\"id\":2604,\"method\":\"tools/call\",\"params\":{\"name\":\"query_logic\",\"arguments\":{\"goal\":\"feature_status(_, Status)\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2605,\"method\":\"tools/call\",\"params\":{\"name\":\"query_logic\",\"arguments\":{\"goal\":\"task_status(_, Status)\"}}}"
-RESPONSE=$(send_mcp "$RENAME_HAPPY_INPUT")
-RENAME_HAPPY_LINE=$(echo "$RESPONSE" | grep '"id":2603')
-QUERY_FEATURE_LINE=$(echo "$RESPONSE" | grep '"id":2604')
-QUERY_TASK_LINE=$(echo "$RESPONSE" | grep '"id":2605')
+rename_content_json() {
+    jq -c '.result.content[0].text | fromjson' <<< "$1"
+}
 
-assert_contains "rename_predicate happy path returns success" "$RENAME_HAPPY_LINE" '"isError":false'
-assert_contains "rename_predicate returns renamed_facts count" "$RENAME_HAPPY_LINE" '\"renamed_facts\"'
-assert_contains "after rename, feature_status has done result" "$QUERY_FEATURE_LINE" 'done'
-assert_contains "after rename, feature_status has pending result" "$QUERY_FEATURE_LINE" 'pending'
-assert_contains "after rename, task_status query returns 0 results" "$QUERY_TASK_LINE" '[]'
+rename_query_count() {
+    jq -r '.result.content[0].text | fromjson | length' <<< "$1"
+}
 
-# --- Test: rename_predicate dry_run preview (F025/US1) ---
-echo "Test: rename_predicate dry_run preview"
-RENAME_DRYRUN_INPUT="{\"jsonrpc\":\"2.0\",\"id\":2610,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"task_status(f003, done)\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2611,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"task_status(f004, pending)\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2612,\"method\":\"tools/call\",\"params\":{\"name\":\"define_rule\",\"arguments\":{\"head\":\"is_resolved(F)\",\"body\":\"task_status(F, done)\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2613,\"method\":\"tools/call\",\"params\":{\"name\":\"rename_predicate\",\"arguments\":{\"old_functor\":\"task_status\",\"new_functor\":\"feature_status\",\"arity\":2,\"dry_run\":true}}}
-{\"jsonrpc\":\"2.0\",\"id\":2614,\"method\":\"tools/call\",\"params\":{\"name\":\"query_logic\",\"arguments\":{\"goal\":\"task_status(_, Status)\"}}}"
-RESPONSE=$(send_mcp "$RENAME_DRYRUN_INPUT")
-RENAME_DRYRUN_LINE=$(echo "$RESPONSE" | grep '"id":2613')
-QUERY_DRYRUN_LINE=$(echo "$RESPONSE" | grep '"id":2614')
+echo "Test: rename predicate through MCP preserves logical behavior"
+RENAME_SCHEMA_RESPONSE=$(send_mcp '{"jsonrpc":"2.0","id":7000,"method":"tools/list","params":{}}')
+RENAME_SCHEMA_COUNT=$(jq -r '[.result.tools[] | select(.name == "rename_predicate")] | length' <<< "$RENAME_SCHEMA_RESPONSE")
+RENAME_SCHEMA=$(jq -c '.result.tools[] | select(.name == "rename_predicate") | .inputSchema' <<< "$RENAME_SCHEMA_RESPONSE")
+assert_equals "rename schema: exactly one public tool" "1" "$RENAME_SCHEMA_COUNT"
+assert_equals "rename schema: exact property names" '["arity","dry_run","memory","new_functor","old_functor","propagate_cross_memory_refs"]' "$(jq -c '.properties | keys' <<< "$RENAME_SCHEMA")"
+assert_equals "rename schema: exact required properties" '["new_functor","old_functor"]' "$(jq -c '.required | sort' <<< "$RENAME_SCHEMA")"
+assert_equals "rename schema: required functors are strings" '["string","string"]' "$(jq -c '[.properties.old_functor.type,.properties.new_functor.type]' <<< "$RENAME_SCHEMA")"
+assert_equals "rename schema: optional property types are exact" '["integer","string","boolean","boolean"]' "$(jq -c '[.properties.arity.type,.properties.memory.type,.properties.dry_run.type,.properties.propagate_cross_memory_refs.type]' <<< "$RENAME_SCHEMA")"
 
-assert_contains "dry_run returns success" "$RENAME_DRYRUN_LINE" '"isError":false'
-assert_contains "dry_run response contains renamed_facts" "$RENAME_DRYRUN_LINE" '\"renamed_facts\"'
-assert_contains "dry_run response contains rewritten_rule_bodies" "$RENAME_DRYRUN_LINE" '\"rewritten_rule_bodies\"'
-assert_contains "dry_run response contains affected_rule_ids" "$RENAME_DRYRUN_LINE" '\"affected_rule_ids\"'
-assert_contains "dry_run response contains preserved_assumptions" "$RENAME_DRYRUN_LINE" '\"preserved_assumptions\"'
-assert_contains "dry_run response contains cross_memory_impact" "$RENAME_DRYRUN_LINE" '\"cross_memory_impact\"'
-assert_contains "dry_run response contains warnings" "$RENAME_DRYRUN_LINE" '\"warnings\"'
-assert_contains "after dry_run, task_status still has done result" "$QUERY_DRYRUN_LINE" 'done'
-assert_contains "after dry_run, task_status still has pending result" "$QUERY_DRYRUN_LINE" 'pending'
+RENAME_LOGICAL_DIR=$(mktemp -d)
+RENAME_LOGICAL_WRITE=$'{"jsonrpc":"2.0","id":7001,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"logical_source(alpha)"}}}\n{"jsonrpc":"2.0","id":7002,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"logical_seed(beta)"}}}\n{"jsonrpc":"2.0","id":7003,"method":"tools/call","params":{"name":"define_rule","arguments":{"head":"logical_source(X)","body":"logical_seed(X)"}}}\n{"jsonrpc":"2.0","id":7004,"method":"tools/call","params":{"name":"define_rule","arguments":{"head":"logical_dependent(X)","body":"logical_source(X)"}}}\n{"jsonrpc":"2.0","id":7005,"method":"tools/call","params":{"name":"assume_fact","arguments":{"fact":"logical_source(gamma)","assumption":"logical_support"}}}\n{"jsonrpc":"2.0","id":7006,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"logical_source","new_functor":"logical_destination"}}}\n{"jsonrpc":"2.0","id":7007,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"logical_source(X)"}}}\n{"jsonrpc":"2.0","id":7008,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"logical_destination(X)"}}}\n{"jsonrpc":"2.0","id":7009,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"logical_dependent(X)"}}}\n{"jsonrpc":"2.0","id":7010,"method":"tools/call","params":{"name":"get_belief_status","arguments":{"fact":"logical_destination(gamma)"}}}'
+RENAME_LOGICAL_RESPONSE=$(send_mcp_persist "$RENAME_LOGICAL_WRITE" "$RENAME_LOGICAL_DIR")
+RENAME_LOGICAL_RESULT=$(rename_response_for_id "$RENAME_LOGICAL_RESPONSE" 7006)
+RENAME_LOGICAL_PAYLOAD=$(rename_content_json "$RENAME_LOGICAL_RESULT")
+assert_equals "logical rename: public result succeeds" "false" "$(jq -r '.result.isError' <<< "$RENAME_LOGICAL_RESULT")"
+assert_equals "logical rename: inferred arity" "1" "$(jq -r '.arity' <<< "$RENAME_LOGICAL_PAYLOAD")"
+assert_equals "logical rename: omitted memory defaults to default" "default" "$(jq -r '.memory' <<< "$RENAME_LOGICAL_PAYLOAD")"
+assert_equals "logical rename: omitted dry_run defaults false" "false" "$(jq -r '.dry_run' <<< "$RENAME_LOGICAL_PAYLOAD")"
+assert_equals "logical rename: old identity is empty" "0" "$(rename_query_count "$(rename_response_for_id "$RENAME_LOGICAL_RESPONSE" 7007)")"
+assert_true "logical rename: new identity resolves facts and rule head" test "$(rename_query_count "$(rename_response_for_id "$RENAME_LOGICAL_RESPONSE" 7008)")" -ge 3
+assert_true "logical rename: dependent rule resolves renamed body" test "$(rename_query_count "$(rename_response_for_id "$RENAME_LOGICAL_RESPONSE" 7009)")" -ge 3
+assert_equals "logical rename: assumption remains supported" "in" "$(rename_content_json "$(rename_response_for_id "$RENAME_LOGICAL_RESPONSE" 7010)" | jq -r '.status')"
+assert_equals "logical rename: assumption name is preserved" "true" "$(rename_content_json "$(rename_response_for_id "$RENAME_LOGICAL_RESPONSE" 7010)" | jq -r '.justifications == ["logical_support"]')"
 
-# --- Test: rename_predicate collision rejection (F025/US2) ---
-echo "Test: rename_predicate collision rejection"
-RENAME_COLLISION_INPUT="{\"jsonrpc\":\"2.0\",\"id\":2620,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"task_status(f005, done)\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2621,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"feature_status(f006, pending)\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2622,\"method\":\"tools/call\",\"params\":{\"name\":\"rename_predicate\",\"arguments\":{\"old_functor\":\"task_status\",\"new_functor\":\"feature_status\",\"arity\":2}}}"
-RESPONSE=$(send_mcp "$RENAME_COLLISION_INPUT")
-RENAME_COLLISION_LINE=$(echo "$RESPONSE" | grep '"id":2622')
+RENAME_LOGICAL_RESTART=$'{"jsonrpc":"2.0","id":7011,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"logical_source(X)"}}}\n{"jsonrpc":"2.0","id":7012,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"logical_destination(X)"}}}\n{"jsonrpc":"2.0","id":7013,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"logical_dependent(X)"}}}\n{"jsonrpc":"2.0","id":7014,"method":"tools/call","params":{"name":"get_belief_status","arguments":{"fact":"logical_destination(gamma)"}}}'
+RENAME_LOGICAL_RESTART_RESPONSE=$(send_mcp_persist "$RENAME_LOGICAL_RESTART" "$RENAME_LOGICAL_DIR")
+assert_equals "logical rename restart: old identity remains empty" "0" "$(rename_query_count "$(rename_response_for_id "$RENAME_LOGICAL_RESTART_RESPONSE" 7011)")"
+assert_true "logical rename restart: new identity persists" test "$(rename_query_count "$(rename_response_for_id "$RENAME_LOGICAL_RESTART_RESPONSE" 7012)")" -ge 3
+assert_true "logical rename restart: dependent rule persists" test "$(rename_query_count "$(rename_response_for_id "$RENAME_LOGICAL_RESTART_RESPONSE" 7013)")" -ge 3
+assert_equals "logical rename restart: assumption support persists" "in" "$(rename_content_json "$(rename_response_for_id "$RENAME_LOGICAL_RESTART_RESPONSE" 7014)" | jq -r '.status')"
+assert_equals "logical rename restart: assumption name persists" "true" "$(rename_content_json "$(rename_response_for_id "$RENAME_LOGICAL_RESTART_RESPONSE" 7014)" | jq -r '.justifications == ["logical_support"]')"
+rm -rf "$RENAME_LOGICAL_DIR"
 
-assert_contains "collision returns isError true" "$RENAME_COLLISION_LINE" '"isError":true'
-assert_contains "collision error message mentions collision" "$RENAME_COLLISION_LINE" "collision"
+echo "Test: dry-run predicate rename leaves knowledge unchanged"
+RENAME_DRY_DIR=$(mktemp -d)
+RENAME_DRY_WRITE=$'{"jsonrpc":"2.0","id":7100,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"preview_source(item)"}}}\n{"jsonrpc":"2.0","id":7101,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"preview_control(stable)"}}}\n{"jsonrpc":"2.0","id":7102,"method":"tools/call","params":{"name":"define_rule","arguments":{"head":"preview_view(X)","body":"preview_source(X)"}}}\n{"jsonrpc":"2.0","id":7090,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"preview_source(X)"}}}\n{"jsonrpc":"2.0","id":7091,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"preview_destination(X)"}}}\n{"jsonrpc":"2.0","id":7092,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"preview_control(X)"}}}\n{"jsonrpc":"2.0","id":7103,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"preview_source","new_functor":"preview_destination","arity":1,"dry_run":true}}}\n{"jsonrpc":"2.0","id":7104,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"preview_source(X)"}}}\n{"jsonrpc":"2.0","id":7105,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"preview_destination(X)"}}}\n{"jsonrpc":"2.0","id":7106,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"preview_control(X)"}}}'
+RENAME_DRY_RESPONSE=$(send_mcp_persist "$RENAME_DRY_WRITE" "$RENAME_DRY_DIR")
+RENAME_DRY_PREVIEW=$(rename_content_json "$(rename_response_for_id "$RENAME_DRY_RESPONSE" 7103)")
+assert_equals "dry run: reports preview mode" "true" "$(jq -r '.dry_run' <<< "$RENAME_DRY_PREVIEW")"
+assert_equals "dry run: old identity matches the pre-preview baseline" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESPONSE" 7090)")" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESPONSE" 7104)")"
+assert_equals "dry run: new identity matches the pre-preview baseline" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESPONSE" 7091)")" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESPONSE" 7105)")"
+assert_equals "dry run: control identity matches the pre-preview baseline" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESPONSE" 7092)")" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESPONSE" 7106)")"
+assert_equals "dry run: old identity remains before restart" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESPONSE" 7104)")"
+assert_equals "dry run: new identity is absent before restart" "0" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESPONSE" 7105)")"
+assert_equals "dry run: control identity remains before restart" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESPONSE" 7106)")"
 
-# --- Test: rename_predicate ISO operator rejection (F025/US3) ---
-echo "Test: rename_predicate ISO operator rejection"
-RENAME_ISO_INPUT="{\"jsonrpc\":\"2.0\",\"id\":2630,\"method\":\"tools/call\",\"params\":{\"name\":\"rename_predicate\",\"arguments\":{\"old_functor\":\"=\",\"new_functor\":\"renamed_eq\",\"arity\":2}}}"
-RESPONSE=$(send_mcp "$RENAME_ISO_INPUT")
-RENAME_ISO_LINE=$(echo "$RESPONSE" | grep '"id":2630')
+RENAME_DRY_RESTART=$'{"jsonrpc":"2.0","id":7107,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"preview_source(X)"}}}\n{"jsonrpc":"2.0","id":7108,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"preview_destination(X)"}}}\n{"jsonrpc":"2.0","id":7109,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"preview_control(X)"}}}\n{"jsonrpc":"2.0","id":7110,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"absent_preview_source","new_functor":"unused_preview_destination","dry_run":true}}}\n{"jsonrpc":"2.0","id":7111,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"absent_preview_source","new_functor":"unused_preview_destination","dry_run":true}}}\n{"jsonrpc":"2.0","id":7112,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"preview_source","new_functor":"preview_destination","arity":1}}}\n{"jsonrpc":"2.0","id":7113,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"preview_source(X)"}}}\n{"jsonrpc":"2.0","id":7114,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"preview_destination(X)"}}}'
+RENAME_DRY_RESTART_RESPONSE=$(send_mcp_persist "$RENAME_DRY_RESTART" "$RENAME_DRY_DIR")
+assert_equals "dry run restart: old identity remains" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESTART_RESPONSE" 7107)")"
+assert_equals "dry run restart: new identity remains absent" "0" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESTART_RESPONSE" 7108)")"
+assert_equals "dry run restart: control identity remains" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESTART_RESPONSE" 7109)")"
+RENAME_MISSING_ONE=$(rename_content_json "$(rename_response_for_id "$RENAME_DRY_RESTART_RESPONSE" 7110)")
+RENAME_MISSING_TWO=$(rename_content_json "$(rename_response_for_id "$RENAME_DRY_RESTART_RESPONSE" 7111)")
+assert_equals "missing source preview: succeeds" "false" "$(jq -r '.result.isError' <<< "$(rename_response_for_id "$RENAME_DRY_RESTART_RESPONSE" 7110)")"
+assert_equals "missing source preview: reports preview mode" "true" "$(jq -r '.dry_run' <<< "$RENAME_MISSING_ONE")"
+assert_equals "missing source preview: omitted arity remains null" "null" "$(jq -r '.arity' <<< "$RENAME_MISSING_ONE")"
+assert_equals "missing source preview: canonical and compatibility counts are zero" '[0,0,0,0,0]' "$(jq -c '[.renamed_facts,.renamed_rule_heads,.rewritten_rule_bodies_count,.renamed_rules,.preserved_assumptions]' <<< "$RENAME_MISSING_ONE")"
+assert_equals "missing source preview: diff is empty" "0" "$(jq -r '.diff | length' <<< "$RENAME_MISSING_ONE")"
+assert_equals "missing source preview: repeated payload is deterministic" "$(printf '%s' "$RENAME_MISSING_ONE" | sha256sum | cut -d' ' -f1)" "$(printf '%s' "$RENAME_MISSING_TWO" | sha256sum | cut -d' ' -f1)"
+RENAME_DRY_APPLY=$(rename_content_json "$(rename_response_for_id "$RENAME_DRY_RESTART_RESPONSE" 7112)")
+assert_equals "dry run: preview and apply counts match exact state" "$(jq -c '[.renamed_facts,.renamed_rule_heads,.rewritten_rule_bodies_count,.preserved_assumptions]' <<< "$RENAME_DRY_PREVIEW")" "$(jq -c '[.renamed_facts,.renamed_rule_heads,.rewritten_rule_bodies_count,.preserved_assumptions]' <<< "$RENAME_DRY_APPLY")"
+assert_equals "dry run apply: old identity is removed" "0" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESTART_RESPONSE" 7113)")"
+assert_equals "dry run apply: new identity is present" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_DRY_RESTART_RESPONSE" 7114)")"
+rm -rf "$RENAME_DRY_DIR"
 
-assert_contains "ISO operator returns isError true" "$RENAME_ISO_LINE" '"isError":true'
+echo "Test: cross-memory predicate rename reports and preserves read-only references"
+RENAME_CROSS_INPUT=$'{"jsonrpc":"2.0","id":7200,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"cross_source(item)"}}}\n{"jsonrpc":"2.0","id":7201,"method":"tools/call","params":{"name":"create_memory","arguments":{"name":"cross_writer"}}}\n{"jsonrpc":"2.0","id":7202,"method":"tools/call","params":{"name":"create_memory","arguments":{"name":"cross_archive"}}}\n{"jsonrpc":"2.0","id":7210,"method":"tools/call","params":{"name":"mount_memory","arguments":{"name":"cross_writer"}}}\n{"jsonrpc":"2.0","id":7211,"method":"tools/call","params":{"name":"mount_memory","arguments":{"name":"cross_archive"}}}\n{"jsonrpc":"2.0","id":7203,"method":"tools/call","params":{"name":"define_rule","arguments":{"head":"writer_view(X)","body":"default:cross_source(X)","memory":"cross_writer"}}}\n{"jsonrpc":"2.0","id":7204,"method":"tools/call","params":{"name":"define_rule","arguments":{"head":"archive_view(X)","body":"default:cross_source(X)","memory":"cross_archive"}}}\n{"jsonrpc":"2.0","id":7205,"method":"tools/call","params":{"name":"unmount_memory","arguments":{"name":"cross_archive"}}}\n{"jsonrpc":"2.0","id":7206,"method":"tools/call","params":{"name":"mount_memory","arguments":{"name":"cross_archive","mode":"ro"}}}\n{"jsonrpc":"2.0","id":7207,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"cross_source","new_functor":"cross_destination","arity":1,"propagate_cross_memory_refs":true}}}\n{"jsonrpc":"2.0","id":7208,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"clause(writer_view(X), Body)","memory":"cross_writer"}}}\n{"jsonrpc":"2.0","id":7209,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"clause(archive_view(X), Body)","memory":"cross_archive"}}}'
+RENAME_CROSS_RESPONSE=$(send_mcp "$RENAME_CROSS_INPUT")
+assert_equals "cross memory setup: writable segment is mounted" "false" "$(rename_response_for_id "$RENAME_CROSS_RESPONSE" 7210 | jq -r '.result.isError')"
+assert_equals "cross memory setup: archive segment is mounted writable for seeding" "false" "$(rename_response_for_id "$RENAME_CROSS_RESPONSE" 7211 | jq -r '.result.isError')"
+assert_equals "cross memory setup: writable rule is seeded" "false" "$(rename_response_for_id "$RENAME_CROSS_RESPONSE" 7203 | jq -r '.result.isError')"
+assert_equals "cross memory setup: archive rule is seeded" "false" "$(rename_response_for_id "$RENAME_CROSS_RESPONSE" 7204 | jq -r '.result.isError')"
+RENAME_CROSS_PAYLOAD=$(rename_content_json "$(rename_response_for_id "$RENAME_CROSS_RESPONSE" 7207)")
+assert_equals "cross memory: writable segment is reported once" "1" "$(jq -r '.cross_memory_impact.rewritten | length' <<< "$RENAME_CROSS_PAYLOAD")"
+assert_equals "cross memory: writable entry has exact shape" '["cross_writer",1,1]' "$(jq -c '[.cross_memory_impact.rewritten[0].memory,.cross_memory_impact.rewritten[0].reference_count,.cross_memory_impact.rewritten[0].rewritten_rule_count]' <<< "$RENAME_CROSS_PAYLOAD")"
+assert_equals "cross memory: read-only segment is reported once" "1" "$(jq -r '.cross_memory_impact.skipped_readonly | length' <<< "$RENAME_CROSS_PAYLOAD")"
+assert_equals "cross memory: read-only entry has exact reason" '["cross_archive",1,"memory is read-only"]' "$(jq -c '[.cross_memory_impact.skipped_readonly[0].memory,.cross_memory_impact.skipped_readonly[0].reference_count,.cross_memory_impact.skipped_readonly[0].reason]' <<< "$RENAME_CROSS_PAYLOAD")"
+assert_equals "cross memory: writable stored rule is rewritten" "true" "$(rename_response_for_id "$RENAME_CROSS_RESPONSE" 7208 | jq -r '.result.content[0].text | contains("cross_destination") and (contains("cross_source") | not)')"
+assert_equals "cross memory: read-only stored rule remains unchanged" "true" "$(rename_response_for_id "$RENAME_CROSS_RESPONSE" 7209 | jq -r '.result.content[0].text | contains("cross_source") and (contains("cross_destination") | not)')"
 
-# --- Test: rename_predicate read-only memory rejection (F025/US4) ---
-echo "Test: rename_predicate read-only memory rejection"
-RENAME_RO_INPUT="{\"jsonrpc\":\"2.0\",\"id\":2640,\"method\":\"tools/call\",\"params\":{\"name\":\"create_memory\",\"arguments\":{\"name\":\"ro_test_f025\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2641,\"method\":\"tools/call\",\"params\":{\"name\":\"mount_memory\",\"arguments\":{\"name\":\"ro_test_f025\",\"mode\":\"ro\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2642,\"method\":\"tools/call\",\"params\":{\"name\":\"rename_predicate\",\"arguments\":{\"old_functor\":\"task_status\",\"new_functor\":\"feature_status\",\"arity\":2,\"memory\":\"ro_test_f025\"}}}"
-RESPONSE=$(send_mcp "$RENAME_RO_INPUT")
-RENAME_RO_LINE=$(echo "$RESPONSE" | grep '"id":2642')
+echo "Test: predicate rename rejects an existing destination through MCP"
+RENAME_COLLISION_INPUT=$'{"jsonrpc":"2.0","id":7500,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"collision_source(alpha)"}}}\n{"jsonrpc":"2.0","id":7501,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"collision_destination(beta)"}}}\n{"jsonrpc":"2.0","id":7502,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"collision_source","new_functor":"collision_destination","arity":1}}}\n{"jsonrpc":"2.0","id":7503,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"collision_source(X)"}}}\n{"jsonrpc":"2.0","id":7504,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"collision_destination(X)"}}}'
+RENAME_COLLISION_RESPONSE=$(send_mcp "$RENAME_COLLISION_INPUT")
+RENAME_COLLISION_RESULT=$(rename_response_for_id "$RENAME_COLLISION_RESPONSE" 7502)
+assert_equals "collision: result is an error" "true" "$(jq -r '.result.isError' <<< "$RENAME_COLLISION_RESULT")"
+assert_equals "collision: sole error text is exact" "new_functor already has clauses in target memory: rename would cause collision" "$(jq -r '.result.content | if length == 1 then .[0].text else "invalid content count" end' <<< "$RENAME_COLLISION_RESULT")"
+assert_equals "collision: source identity is unchanged" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_COLLISION_RESPONSE" 7503)")"
+assert_equals "collision: destination identity is unchanged" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_COLLISION_RESPONSE" 7504)")"
+assert_true "collision: source retains its exact seeded binding" test "$(rename_content_json "$(rename_response_for_id "$RENAME_COLLISION_RESPONSE" 7503)" | jq -r '[.[].X] == ["alpha"]')" = "true"
+assert_true "collision: destination retains its exact seeded binding" test "$(rename_content_json "$(rename_response_for_id "$RENAME_COLLISION_RESPONSE" 7504)" | jq -r '[.[].X] == ["beta"]')" = "true"
 
-assert_contains "read-only memory returns isError true" "$RENAME_RO_LINE" '"isError":true'
-assert_contains "read-only error message mentions read-only" "$RENAME_RO_LINE" "read-only"
+echo "Test: predicate rename requires arity for ambiguous functors through MCP"
+RENAME_AMBIGUOUS_INPUT=$'{"jsonrpc":"2.0","id":7510,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"ambiguous_source(one)"}}}\n{"jsonrpc":"2.0","id":7511,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"ambiguous_source(one, two)"}}}\n{"jsonrpc":"2.0","id":7512,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"ambiguous_source","new_functor":"ambiguous_destination"}}}\n{"jsonrpc":"2.0","id":7513,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"ambiguous_source(X)"}}}\n{"jsonrpc":"2.0","id":7514,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"ambiguous_source(X, Y)"}}}\n{"jsonrpc":"2.0","id":7515,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"ambiguous_destination(X)"}}}'
+RENAME_AMBIGUOUS_RESPONSE=$(send_mcp "$RENAME_AMBIGUOUS_INPUT")
+RENAME_AMBIGUOUS_RESULT=$(rename_response_for_id "$RENAME_AMBIGUOUS_RESPONSE" 7512)
+assert_equals "ambiguous functor: result is an error" "true" "$(jq -r '.result.isError' <<< "$RENAME_AMBIGUOUS_RESULT")"
+assert_equals "ambiguous functor: sole error text is exact" "old_functor exists at multiple arities: [1, 2]; specify arity explicitly" "$(jq -r '.result.content | if length == 1 then .[0].text else "invalid content count" end' <<< "$RENAME_AMBIGUOUS_RESULT")"
+assert_equals "ambiguous functor: arity one is unchanged" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_AMBIGUOUS_RESPONSE" 7513)")"
+assert_equals "ambiguous functor: arity two is unchanged" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_AMBIGUOUS_RESPONSE" 7514)")"
+assert_equals "ambiguous functor: destination is absent" "0" "$(rename_query_count "$(rename_response_for_id "$RENAME_AMBIGUOUS_RESPONSE" 7515)")"
+assert_true "ambiguous functor: arity one retains its exact seeded binding" test "$(rename_content_json "$(rename_response_for_id "$RENAME_AMBIGUOUS_RESPONSE" 7513)" | jq -r '[.[].X] == ["one"]')" = "true"
+assert_true "ambiguous functor: arity two retains its exact seeded binding" test "$(rename_content_json "$(rename_response_for_id "$RENAME_AMBIGUOUS_RESPONSE" 7514)" | jq -r '[.[] | [.X,.Y]] == [["one","two"]]')" = "true"
 
-# --- Test: rename_predicate cross-memory propagation (F025/US5) ---
-echo "Test: rename_predicate cross-memory propagation"
-RENAME_CROSS_INPUT="{\"jsonrpc\":\"2.0\",\"id\":2650,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"task_status(default_f, done)\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2651,\"method\":\"tools/call\",\"params\":{\"name\":\"create_memory\",\"arguments\":{\"name\":\"audit_f025\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2652,\"method\":\"tools/call\",\"params\":{\"name\":\"mount_memory\",\"arguments\":{\"name\":\"audit_f025\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2653,\"method\":\"tools/call\",\"params\":{\"name\":\"define_rule\",\"arguments\":{\"head\":\"audit_rule(X)\",\"body\":\"default:task_status(X, done)\",\"memory\":\"audit_f025\"}}}
-{\"jsonrpc\":\"2.0\",\"id\":2654,\"method\":\"tools/call\",\"params\":{\"name\":\"rename_predicate\",\"arguments\":{\"old_functor\":\"task_status\",\"new_functor\":\"feature_status\",\"arity\":2,\"propagate_cross_memory_refs\":true}}}
-{\"jsonrpc\":\"2.0\",\"id\":2655,\"method\":\"tools/call\",\"params\":{\"name\":\"query_logic\",\"arguments\":{\"goal\":\"audit_rule(X)\",\"memory\":\"audit_f025\"}}}"
-RESPONSE=$(send_mcp "$RENAME_CROSS_INPUT")
-RENAME_CROSS_LINE=$(echo "$RESPONSE" | grep '"id":2654')
-QUERY_CROSS_LINE=$(echo "$RESPONSE" | grep '"id":2655')
+echo "Test: predicate rename rejects protected operators through MCP"
+RENAME_OPERATOR_INPUT=$'{"jsonrpc":"2.0","id":7520,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"operator_guard(stable)"}}}\n{"jsonrpc":"2.0","id":7521,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"=","new_functor":"renamed_equality","arity":2}}}\n{"jsonrpc":"2.0","id":7522,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":",","new_functor":"renamed_conjunction","arity":2}}}\n{"jsonrpc":"2.0","id":7523,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"operator_guard(X)"}}}\n{"jsonrpc":"2.0","id":7524,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"=(operator_left,operator_left)"}}}\n{"jsonrpc":"2.0","id":7525,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"(operator_left=operator_left,operator_right=operator_right)"}}}\n{"jsonrpc":"2.0","id":7526,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"renamed_equality(X,Y)"}}}\n{"jsonrpc":"2.0","id":7527,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"renamed_conjunction(X,Y)"}}}'
+RENAME_OPERATOR_RESPONSE=$(send_mcp "$RENAME_OPERATOR_INPUT")
+for RENAME_OPERATOR_ID in 7521 7522; do
+    RENAME_OPERATOR_RESULT=$(rename_response_for_id "$RENAME_OPERATOR_RESPONSE" "$RENAME_OPERATOR_ID")
+    assert_equals "protected operator request $RENAME_OPERATOR_ID: result is an error" "true" "$(jq -r '.result.isError' <<< "$RENAME_OPERATOR_RESULT")"
+    assert_equals "protected operator request $RENAME_OPERATOR_ID: sole error text is exact" "old_functor is an ISO standard operator and cannot be renamed" "$(jq -r '.result.content | if length == 1 then .[0].text else "invalid content count" end' <<< "$RENAME_OPERATOR_RESULT")"
+done
+assert_equals "protected operators: control state is unchanged" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_OPERATOR_RESPONSE" 7523)")"
+assert_equals "protected equality operator remains callable" "false" "$(rename_response_for_id "$RENAME_OPERATOR_RESPONSE" 7524 | jq -r '.result.isError')"
+assert_equals "protected conjunction operator remains callable" "false" "$(rename_response_for_id "$RENAME_OPERATOR_RESPONSE" 7525 | jq -r '.result.isError')"
+assert_equals "protected equality destination is absent" "0" "$(rename_query_count "$(rename_response_for_id "$RENAME_OPERATOR_RESPONSE" 7526)")"
+assert_equals "protected conjunction destination is absent" "0" "$(rename_query_count "$(rename_response_for_id "$RENAME_OPERATOR_RESPONSE" 7527)")"
 
-assert_contains "cross-memory rename returns success" "$RENAME_CROSS_LINE" '"isError":false'
-assert_contains "cross-memory response contains cross_memory_impact" "$RENAME_CROSS_LINE" '\"cross_memory_impact\"'
-# Per ADR-0006 (per-segment engine isolation, B001/#54): a rule whose BODY
-# resolves a goal in another memory (audit_rule(X) :- default:task_status(X))
-# cannot be evaluated — resolution runs inside the audit engine's solver, which
-# has no access to the default engine's clauses. The rename still PROPAGATES the
-# reference (rewrites default:task_status -> default:feature_status, asserted
-# above), but executing that body returns no binding. Deprecated by design.
-assert_contains "cross-memory rule body does not resolve across engines (ADR-0006)" "$QUERY_CROSS_LINE" '[]'
+echo "Test: predicate rename reports read-only target through MCP"
+RENAME_READONLY_INPUT=$'{"jsonrpc":"2.0","id":7530,"method":"tools/call","params":{"name":"create_memory","arguments":{"name":"readonly_target"}}}\n{"jsonrpc":"2.0","id":7538,"method":"tools/call","params":{"name":"mount_memory","arguments":{"name":"readonly_target"}}}\n{"jsonrpc":"2.0","id":7531,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"readonly_source(item)","memory":"readonly_target"}}}\n{"jsonrpc":"2.0","id":7532,"method":"tools/call","params":{"name":"unmount_memory","arguments":{"name":"readonly_target"}}}\n{"jsonrpc":"2.0","id":7533,"method":"tools/call","params":{"name":"mount_memory","arguments":{"name":"readonly_target","mode":"ro"}}}\n{"jsonrpc":"2.0","id":7534,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"readonly_source","new_functor":"readonly_destination","arity":1,"memory":"readonly_target","dry_run":true}}}\n{"jsonrpc":"2.0","id":7535,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"readonly_source","new_functor":"readonly_destination","arity":1,"memory":"readonly_target"}}}\n{"jsonrpc":"2.0","id":7536,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"readonly_source(X)","memory":"readonly_target"}}}\n{"jsonrpc":"2.0","id":7537,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"readonly_destination(X)","memory":"readonly_target"}}}'
+RENAME_READONLY_RESPONSE=$(send_mcp "$RENAME_READONLY_INPUT")
+assert_equals "read-only target setup: writable mount succeeds" "false" "$(rename_response_for_id "$RENAME_READONLY_RESPONSE" 7538 | jq -r '.result.isError')"
+assert_equals "read-only target setup: source fact is seeded" "false" "$(rename_response_for_id "$RENAME_READONLY_RESPONSE" 7531 | jq -r '.result.isError')"
+RENAME_READONLY_PREVIEW=$(rename_content_json "$(rename_response_for_id "$RENAME_READONLY_RESPONSE" 7534)")
+assert_equals "read-only target: dry run succeeds" "false" "$(rename_response_for_id "$RENAME_READONLY_RESPONSE" 7534 | jq -r '.result.isError')"
+assert_equals "read-only target: dry run reports the complete typed impact" '["string","string","string","number","boolean","number","number","number","array","array","object","array","number","number","array","array"]' "$(jq -c '[.old_functor,.new_functor,.memory,.arity,.dry_run,.renamed_facts,.renamed_rule_heads,.rewritten_rule_bodies_count,.preserved_assumption_names,.diff,.cross_memory_impact,.warnings,.renamed_rules,.preserved_assumptions,.rewritten_rule_bodies,.affected_rule_ids] | map(type)' <<< "$RENAME_READONLY_PREVIEW")"
+assert_equals "read-only target: dry run impact values are exact" '["readonly_source","readonly_destination","readonly_target",1,true,1,0,0,[],1,0,[],[]]' "$(jq -c '[.old_functor,.new_functor,.memory,.arity,.dry_run,.renamed_facts,.renamed_rule_heads,.rewritten_rule_bodies_count,.preserved_assumption_names,(.diff|length),(.cross_memory_impact.rewritten|length),.warnings,.rewritten_rule_bodies]' <<< "$RENAME_READONLY_PREVIEW")"
+assert_equals "read-only target: apply reports exact error" "Memory is read-only" "$(rename_response_for_id "$RENAME_READONLY_RESPONSE" 7535 | jq -r '.result.content | if length == 1 then .[0].text else "invalid content count" end')"
+assert_equals "read-only target: apply is an error" "true" "$(rename_response_for_id "$RENAME_READONLY_RESPONSE" 7535 | jq -r '.result.isError')"
+assert_equals "read-only target: old identity remains" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_READONLY_RESPONSE" 7536)")"
+assert_equals "read-only target: new identity is absent" "0" "$(rename_query_count "$(rename_response_for_id "$RENAME_READONLY_RESPONSE" 7537)")"
+
+echo "Test: predicate rename warns when propagation is disabled through MCP"
+RENAME_WARNING_INPUT=$'{"jsonrpc":"2.0","id":7540,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"warning_source(item)"}}}\n{"jsonrpc":"2.0","id":7541,"method":"tools/call","params":{"name":"create_memory","arguments":{"name":"warning_observer"}}}\n{"jsonrpc":"2.0","id":7545,"method":"tools/call","params":{"name":"mount_memory","arguments":{"name":"warning_observer"}}}\n{"jsonrpc":"2.0","id":7542,"method":"tools/call","params":{"name":"define_rule","arguments":{"head":"warning_view(X)","body":"default:warning_source(X), default:warning_source(X)","memory":"warning_observer"}}}\n{"jsonrpc":"2.0","id":7543,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"warning_source","new_functor":"warning_destination","arity":1}}}\n{"jsonrpc":"2.0","id":7544,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"clause(warning_view(X), Body)","memory":"warning_observer"}}}'
+RENAME_WARNING_RESPONSE=$(send_mcp "$RENAME_WARNING_INPUT")
+assert_equals "propagation disabled setup: observer is mounted" "false" "$(rename_response_for_id "$RENAME_WARNING_RESPONSE" 7545 | jq -r '.result.isError')"
+assert_equals "propagation disabled setup: external rule is seeded" "false" "$(rename_response_for_id "$RENAME_WARNING_RESPONSE" 7542 | jq -r '.result.isError')"
+RENAME_WARNING_PAYLOAD=$(rename_content_json "$(rename_response_for_id "$RENAME_WARNING_RESPONSE" 7543)")
+assert_equals "propagation disabled: exactly one grouped warning" "1" "$(jq -r '.warnings | length' <<< "$RENAME_WARNING_PAYLOAD")"
+assert_equals "propagation disabled: warning shape and reason are exact" '["warning_observer",2,2,"cross-memory propagation disabled"]' "$(jq -c '[.warnings[0].memory,.warnings[0].reference_count,.warnings[0].refs,.warnings[0].reason]' <<< "$RENAME_WARNING_PAYLOAD")"
+assert_equals "propagation disabled: writable external rule remains unchanged" "true" "$(rename_response_for_id "$RENAME_WARNING_RESPONSE" 7544 | jq -r '.result.content[0].text | contains("warning_source") and (contains("warning_destination") | not)')"
+
+echo "Test: predicate rename rejects invalid arguments through MCP without mutation"
+RENAME_INVALID_DIR=$(mktemp -d)
+RENAME_INVALID_INPUT=$'{"jsonrpc":"2.0","id":7550,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"invalid_guard(stable)"}}}\n{"jsonrpc":"2.0","id":7551,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"new_functor":"valid_target"}}}\n{"jsonrpc":"2.0","id":7552,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":null,"new_functor":"valid_target"}}}\n{"jsonrpc":"2.0","id":7553,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":7,"new_functor":"valid_target"}}}\n{"jsonrpc":"2.0","id":7554,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"","new_functor":"valid_target"}}}\n{"jsonrpc":"2.0","id":7555,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"invalid-name","new_functor":"valid_target"}}}\n{"jsonrpc":"2.0","id":7556,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"invalid_guard"}}}\n{"jsonrpc":"2.0","id":7557,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"invalid_guard","new_functor":null}}}\n{"jsonrpc":"2.0","id":7558,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"invalid_guard","new_functor":7}}}\n{"jsonrpc":"2.0","id":7559,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"invalid_guard","new_functor":""}}}\n{"jsonrpc":"2.0","id":7560,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"invalid_guard","new_functor":"invalid-name"}}}\n{"jsonrpc":"2.0","id":7561,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"invalid_guard","new_functor":"valid_target","arity":-1}}}\n{"jsonrpc":"2.0","id":7562,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"invalid_guard","new_functor":"valid_target","arity":1.5}}}\n{"jsonrpc":"2.0","id":7563,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"invalid_guard","new_functor":"valid_target","dry_run":"TRUE"}}}\n{"jsonrpc":"2.0","id":7564,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"invalid_guard","new_functor":"valid_target","propagate_cross_memory_refs":1}}}\n{"jsonrpc":"2.0","id":7565,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"invalid_guard(X)"}}}'
+RENAME_INVALID_RESPONSE=$(send_mcp_persist "$RENAME_INVALID_INPUT" "$RENAME_INVALID_DIR")
+RENAME_INVALID_MATCHES=0
+for RENAME_INVALID_ID in $(seq 7551 7564); do
+    RENAME_INVALID_RESULT=$(rename_response_for_id "$RENAME_INVALID_RESPONSE" "$RENAME_INVALID_ID")
+    if [ "$(jq -r '.result.isError' <<< "$RENAME_INVALID_RESULT")" = "true" ] &&
+        [ "$(jq -r '.result.content | if length == 1 then .[0].text else "invalid content count" end' <<< "$RENAME_INVALID_RESULT")" = "InvalidArguments" ]; then
+        RENAME_INVALID_MATCHES=$((RENAME_INVALID_MATCHES + 1))
+    fi
+done
+assert_equals "invalid arguments: every fixed request has exact protocol serialization" "14" "$RENAME_INVALID_MATCHES"
+assert_equals "invalid arguments: state is unchanged before restart" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_INVALID_RESPONSE" 7565)")"
+RENAME_INVALID_RESTART=$(send_mcp_persist '{"jsonrpc":"2.0","id":7566,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"invalid_guard(X)"}}}' "$RENAME_INVALID_DIR")
+assert_equals "invalid arguments restart: state remains unchanged" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_INVALID_RESTART" 7566)")"
+rm -rf "$RENAME_INVALID_DIR"
+
+rename_wait_for_nonempty_file() {
+    local path="$1" deadline=$((SECONDS + TIMEOUT))
+    while [ ! -s "$path" ]; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            return 1
+        fi
+        sleep 0.02
+    done
+}
+
+rename_wait_for_process_exit() {
+    local pid="$1" deadline=$((SECONDS + TIMEOUT))
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            return 1
+        fi
+        sleep 0.02
+    done
+}
+
+rename_stop_interactive_if_present() {
+    local handle="$1"
+    if [[ -v "INTERACTIVE_MCP_PID[$handle]" ]]; then
+        stop_interactive_mcp_server "$handle"
+    fi
+}
+
+rename_cleanup_rollback() {
+    rename_stop_interactive_if_present rollback
+    if [ -n "${RENAME_ROLLBACK_DIR:-}" ] && [ -d "$RENAME_ROLLBACK_DIR/.zpm/kb/zz_failure/journal.wal" ]; then
+        rmdir "$RENAME_ROLLBACK_DIR/.zpm/kb/zz_failure/journal.wal"
+    fi
+    if [ -n "${RENAME_ROLLBACK_DIR:-}" ] && [ -e "$RENAME_ROLLBACK_DIR/.zpm/kb/zz_failure/journal.saved" ]; then
+        mv "$RENAME_ROLLBACK_DIR/.zpm/kb/zz_failure/journal.saved" "$RENAME_ROLLBACK_DIR/.zpm/kb/zz_failure/journal.wal"
+    fi
+    if [ -n "${RENAME_ROLLBACK_DIR:-}" ] && [ -d "$RENAME_ROLLBACK_DIR" ]; then
+        rm -rf "$RENAME_ROLLBACK_DIR"
+    fi
+}
+
+rename_cleanup_recovery() {
+    if [[ -v RENAME_RECOVERY_OBSERVER_PID ]] && kill -0 "$RENAME_RECOVERY_OBSERVER_PID" 2>/dev/null; then
+        kill -TERM "$RENAME_RECOVERY_OBSERVER_PID"
+    fi
+    rename_stop_interactive_if_present recovery
+    if [[ -v RENAME_RECOVERY_SECOND_LOCK_FD ]]; then
+        flock -u "$RENAME_RECOVERY_SECOND_LOCK_FD"
+        exec {RENAME_RECOVERY_SECOND_LOCK_FD}>&-
+        unset RENAME_RECOVERY_SECOND_LOCK_FD
+    fi
+    if [ -n "${RENAME_RECOVERY_DIR:-}" ] && [ -d "$RENAME_RECOVERY_DIR" ]; then
+        rm -rf "$RENAME_RECOVERY_DIR"
+    fi
+}
+
+rename_cleanup_overlap() {
+    rename_stop_interactive_if_present overlap_first
+    rename_stop_interactive_if_present overlap_second
+    if [ -n "${RENAME_SERIAL_DIR:-}" ] && [ -d "$RENAME_SERIAL_DIR" ]; then
+        rm -rf "$RENAME_SERIAL_DIR"
+    fi
+    if [ -n "${RENAME_OVERLAP_DIR:-}" ] && [ -d "$RENAME_OVERLAP_DIR" ]; then
+        rm -rf "$RENAME_OVERLAP_DIR"
+    fi
+}
+
+echo "Test: predicate rename rollback preserves all memories after persistence failure"
+RENAME_ROLLBACK_DIR=$(mktemp -d)
+trap 'rename_cleanup_rollback' EXIT
+if start_interactive_mcp_server rollback "$RENAME_ROLLBACK_DIR"; then
+    RENAME_ROLLBACK_CREATE=$(send_interactive_mcp_request rollback '{"jsonrpc":"2.0","id":7300,"method":"tools/call","params":{"name":"create_memory","arguments":{"name":"zz_failure"}}}' 7300)
+    if RENAME_ROLLBACK_DUPLICATE=$(send_interactive_mcp_request rollback '{"jsonrpc":"2.0","id":7300,"method":"tools/list","params":{}}' 7300); then
+        assert_true "rollback setup: duplicate acknowledged request ID is rejected" false
+    else
+        assert_true "rollback setup: duplicate acknowledged request ID is rejected" true
+    fi
+    RENAME_ROLLBACK_MOUNT=$(send_interactive_mcp_request rollback '{"jsonrpc":"2.0","id":7301,"method":"tools/call","params":{"name":"mount_memory","arguments":{"name":"zz_failure"}}}' 7301)
+    RENAME_ROLLBACK_SEED_DEFAULT=$(send_interactive_mcp_request rollback '{"jsonrpc":"2.0","id":7302,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"rollback_source(default_item)"}}}' 7302)
+    RENAME_ROLLBACK_SEED_SECOND=$(send_interactive_mcp_request rollback '{"jsonrpc":"2.0","id":7303,"method":"tools/call","params":{"name":"define_rule","arguments":{"head":"rollback_view(X)","body":"default:rollback_source(X)","memory":"zz_failure"}}}' 7303)
+    assert_equals "rollback setup: create is acknowledged" "false" "$(jq -r '.result.isError' <<< "$RENAME_ROLLBACK_CREATE")"
+    assert_equals "rollback setup: mount is acknowledged" "false" "$(jq -r '.result.isError' <<< "$RENAME_ROLLBACK_MOUNT")"
+    assert_equals "rollback setup: default seed is acknowledged" "false" "$(jq -r '.result.isError' <<< "$RENAME_ROLLBACK_SEED_DEFAULT")"
+    assert_equals "rollback setup: second seed is acknowledged" "false" "$(jq -r '.result.isError' <<< "$RENAME_ROLLBACK_SEED_SECOND")"
+
+    mv "$RENAME_ROLLBACK_DIR/.zpm/kb/zz_failure/journal.wal" "$RENAME_ROLLBACK_DIR/.zpm/kb/zz_failure/journal.saved"
+    mkdir "$RENAME_ROLLBACK_DIR/.zpm/kb/zz_failure/journal.wal"
+    RENAME_ROLLBACK_FAILURE=$(send_interactive_mcp_request rollback '{"jsonrpc":"2.0","id":7304,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"rollback_source","new_functor":"rollback_destination","arity":1,"propagate_cross_memory_refs":true}}}' 7304)
+    assert_equals "rollback failure: public request reports an error" "true" "$(jq -r '.result.isError' <<< "$RENAME_ROLLBACK_FAILURE")"
+
+    RENAME_ROLLBACK_OLD_DEFAULT=$(send_interactive_mcp_request rollback '{"jsonrpc":"2.0","id":7305,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"rollback_source(X)"}}}' 7305)
+    RENAME_ROLLBACK_NEW_DEFAULT=$(send_interactive_mcp_request rollback '{"jsonrpc":"2.0","id":7306,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"rollback_destination(X)"}}}' 7306)
+    RENAME_ROLLBACK_OLD_SECOND=$(send_interactive_mcp_request rollback '{"jsonrpc":"2.0","id":7307,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"clause(rollback_view(X), Body)","memory":"zz_failure"}}}' 7307)
+    assert_equals "rollback live: default before image is restored" "1" "$(rename_query_count "$RENAME_ROLLBACK_OLD_DEFAULT")"
+    assert_equals "rollback live: new default identity is absent" "0" "$(rename_query_count "$RENAME_ROLLBACK_NEW_DEFAULT")"
+    assert_equals "rollback live: second-memory before image is restored" "true" "$(jq -r '.result.content[0].text | contains("rollback_source") and (contains("rollback_destination") | not)' <<< "$RENAME_ROLLBACK_OLD_SECOND")"
+
+    stop_interactive_mcp_server rollback
+    rmdir "$RENAME_ROLLBACK_DIR/.zpm/kb/zz_failure/journal.wal"
+    mv "$RENAME_ROLLBACK_DIR/.zpm/kb/zz_failure/journal.saved" "$RENAME_ROLLBACK_DIR/.zpm/kb/zz_failure/journal.wal"
+    RENAME_ROLLBACK_RESTART_INPUT=$'{"jsonrpc":"2.0","id":7308,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"rollback_source(X)"}}}\n{"jsonrpc":"2.0","id":7309,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"rollback_destination(X)"}}}\n{"jsonrpc":"2.0","id":7310,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"clause(rollback_view(X), Body)","memory":"zz_failure"}}}'
+    RENAME_ROLLBACK_RESTART=$(send_mcp_persist "$RENAME_ROLLBACK_RESTART_INPUT" "$RENAME_ROLLBACK_DIR")
+    assert_equals "rollback restart: default before image persists" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_ROLLBACK_RESTART" 7308)")"
+    assert_equals "rollback restart: new identity remains absent" "0" "$(rename_query_count "$(rename_response_for_id "$RENAME_ROLLBACK_RESTART" 7309)")"
+    assert_equals "rollback restart: second-memory before image persists" "true" "$(rename_response_for_id "$RENAME_ROLLBACK_RESTART" 7310 | jq -r '.result.content[0].text | contains("rollback_source") and (contains("rollback_destination") | not)')"
+else
+    assert_true "rollback lifecycle: interactive server starts" false
+fi
+rename_stop_interactive_if_present rollback
+rm -rf "$RENAME_ROLLBACK_DIR"
+trap - EXIT
+
+echo "Test: predicate rename startup recovers incomplete prepared transaction"
+RENAME_RECOVERY_DIR=$(mktemp -d)
+trap 'rename_cleanup_recovery' EXIT
+if start_interactive_mcp_server recovery "$RENAME_RECOVERY_DIR"; then
+    RENAME_RECOVERY_CREATE=$(send_interactive_mcp_request recovery '{"jsonrpc":"2.0","id":7400,"method":"tools/call","params":{"name":"create_memory","arguments":{"name":"zz_recovery"}}}' 7400)
+    RENAME_RECOVERY_MOUNT=$(send_interactive_mcp_request recovery '{"jsonrpc":"2.0","id":7401,"method":"tools/call","params":{"name":"mount_memory","arguments":{"name":"zz_recovery"}}}' 7401)
+    RENAME_RECOVERY_SEED_DEFAULT=$(send_interactive_mcp_request recovery '{"jsonrpc":"2.0","id":7402,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"recovery_source(default_item)"}}}' 7402)
+    RENAME_RECOVERY_SEED_SECOND=$(send_interactive_mcp_request recovery '{"jsonrpc":"2.0","id":7403,"method":"tools/call","params":{"name":"define_rule","arguments":{"head":"recovery_view(X)","body":"default:recovery_source(X)","memory":"zz_recovery"}}}' 7403)
+    assert_equals "recovery setup: create is acknowledged" "false" "$(jq -r '.result.isError' <<< "$RENAME_RECOVERY_CREATE")"
+    assert_equals "recovery setup: mount is acknowledged" "false" "$(jq -r '.result.isError' <<< "$RENAME_RECOVERY_MOUNT")"
+    assert_equals "recovery setup: default seed is acknowledged" "false" "$(jq -r '.result.isError' <<< "$RENAME_RECOVERY_SEED_DEFAULT")"
+    assert_equals "recovery setup: second seed is acknowledged" "false" "$(jq -r '.result.isError' <<< "$RENAME_RECOVERY_SEED_SECOND")"
+
+    exec {RENAME_RECOVERY_SECOND_LOCK_FD}>"$RENAME_RECOVERY_DIR/.zpm/kb/zz_recovery/journal.lock"
+    assert_true "recovery boundary: second participant lock is acquired" flock -w "$TIMEOUT" "$RENAME_RECOVERY_SECOND_LOCK_FD"
+    RENAME_RECOVERY_OFFSET=$(wc -c < "$RENAME_RECOVERY_DIR/.zpm/data/journal.wal")
+    RENAME_RECOVERY_READY="$RENAME_RECOVERY_DIR/observer.ready"
+    RENAME_RECOVERY_PREPARED="$RENAME_RECOVERY_DIR/observer.prepared"
+    RENAME_RECOVERY_SYNCED="$RENAME_RECOVERY_DIR/observer.synced"
+    (
+        printf '%s\n' "$RENAME_RECOVERY_OFFSET" > "$RENAME_RECOVERY_READY"
+        observer_deadline=$((SECONDS + TIMEOUT))
+        while :; do
+            if [ -f "$RENAME_RECOVERY_DIR/.zpm/data/memory-transaction.json" ]; then
+                prepare_record=$(< "$RENAME_RECOVERY_DIR/.zpm/data/memory-transaction.json")
+            else
+                prepare_record=""
+            fi
+            appended=$(tail -c +$((RENAME_RECOVERY_OFFSET + 1)) "$RENAME_RECOVERY_DIR/.zpm/data/journal.wal" 2>/dev/null)
+            if grep -qF '"state":"prepared"' <<< "$prepare_record" &&
+                grep -qF '"memory":"default"' <<< "$prepare_record" &&
+                grep -qF '"memory":"zz_recovery"' <<< "$prepare_record" &&
+                grep -qF 'recovery_source' <<< "$appended" &&
+                grep -qF 'recovery_destination' <<< "$appended"; then
+                printf 'prepared\n' > "$RENAME_RECOVERY_PREPARED"
+                break
+            fi
+            if [ "$SECONDS" -ge "$observer_deadline" ]; then
+                exit 1
+            fi
+            sleep 0.02
+        done
+        exec {observer_default_lock_fd}>"$RENAME_RECOVERY_DIR/.zpm/data/journal.lock"
+        flock -w "$TIMEOUT" "$observer_default_lock_fd"
+        printf 'synced\n' > "$RENAME_RECOVERY_SYNCED"
+        flock -u "$observer_default_lock_fd"
+        exec {observer_default_lock_fd}>&-
+    ) &
+    RENAME_RECOVERY_OBSERVER_PID=$!
+    if rename_wait_for_nonempty_file "$RENAME_RECOVERY_READY"; then
+        assert_true "recovery boundary: observer is ready before rename" true
+        RENAME_RECOVERY_RESPONSE_FILE="$RENAME_RECOVERY_DIR/rename.response"
+        (send_interactive_mcp_request recovery '{"jsonrpc":"2.0","id":7404,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"recovery_source","new_functor":"recovery_destination","arity":1,"propagate_cross_memory_refs":true}}}' 7404 > "$RENAME_RECOVERY_RESPONSE_FILE") &
+        RENAME_RECOVERY_REQUEST_PID=$!
+        if rename_wait_for_nonempty_file "$RENAME_RECOVERY_PREPARED"; then
+            assert_true "recovery boundary: durable prepare with expected bytes is observed" true
+            if rename_wait_for_nonempty_file "$RENAME_RECOVERY_SYNCED"; then
+                assert_true "recovery boundary: default WAL sync completion is proven" true
+                if rename_wait_for_process_exit "$RENAME_RECOVERY_OBSERVER_PID"; then
+                    assert_true "recovery boundary: observer exits after proof" true
+                    kill -KILL "${INTERACTIVE_MCP_PID[recovery]}"
+                    if rename_wait_for_process_exit "${INTERACTIVE_MCP_PID[recovery]}"; then
+                        assert_true "recovery boundary: blocked server exits after kill" true
+                        if ! wait "$RENAME_RECOVERY_REQUEST_PID" 2>/dev/null; then
+                            :
+                        fi
+                        stop_interactive_mcp_server recovery
+                        flock -u "$RENAME_RECOVERY_SECOND_LOCK_FD"
+                        exec {RENAME_RECOVERY_SECOND_LOCK_FD}>&-
+                        unset RENAME_RECOVERY_SECOND_LOCK_FD
+
+                        RENAME_RECOVERY_RESTART_INPUT=$'{"jsonrpc":"2.0","id":7405,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"recovery_source(X)"}}}\n{"jsonrpc":"2.0","id":7406,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"recovery_destination(X)"}}}\n{"jsonrpc":"2.0","id":7407,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"clause(recovery_view(X), Body)","memory":"zz_recovery"}}}'
+                        RENAME_RECOVERY_RESTART=$(send_mcp_persist "$RENAME_RECOVERY_RESTART_INPUT" "$RENAME_RECOVERY_DIR")
+                        assert_equals "recovery restart: default before image is restored" "1" "$(rename_query_count "$(rename_response_for_id "$RENAME_RECOVERY_RESTART" 7405)")"
+                        assert_equals "recovery restart: new identity is absent" "0" "$(rename_query_count "$(rename_response_for_id "$RENAME_RECOVERY_RESTART" 7406)")"
+                        assert_equals "recovery restart: second-memory before image is restored" "true" "$(rename_response_for_id "$RENAME_RECOVERY_RESTART" 7407 | jq -r '.result.content[0].text | contains("recovery_source") and (contains("recovery_destination") | not)')"
+                    else
+                        assert_true "recovery boundary: blocked server exits after kill" false
+                    fi
+                else
+                    assert_true "recovery boundary: observer exits after proof" false
+                fi
+            else
+                assert_true "recovery boundary: default WAL sync completion is proven" false
+            fi
+        else
+            assert_true "recovery boundary: durable prepare with expected bytes is observed" false
+        fi
+    else
+        assert_true "recovery boundary: observer is ready before rename" false
+    fi
+else
+    assert_true "recovery lifecycle: interactive server starts" false
+fi
+rename_stop_interactive_if_present recovery
+rm -rf "$RENAME_RECOVERY_DIR"
+trap - EXIT
+
+echo "Test: overlapping predicate renames refresh stale processes and serialize"
+RENAME_OVERLAP_DIR=$(mktemp -d)
+trap 'rename_cleanup_overlap' EXIT
+RENAME_OVERLAP_SEED=$'{"jsonrpc":"2.0","id":7600,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"overlap_source(item)"}}}\n{"jsonrpc":"2.0","id":7601,"method":"tools/call","params":{"name":"define_rule","arguments":{"head":"overlap_view(X)","body":"overlap_source(X)"}}}'
+RENAME_OVERLAP_SEED_RESPONSE=$(send_mcp_persist "$RENAME_OVERLAP_SEED" "$RENAME_OVERLAP_DIR")
+assert_equals "overlap setup: source fact is acknowledged" "false" "$(rename_response_for_id "$RENAME_OVERLAP_SEED_RESPONSE" 7600 | jq -r '.result.isError')"
+if start_interactive_mcp_server overlap_first "$RENAME_OVERLAP_DIR"; then
+    if start_interactive_mcp_server overlap_second "$RENAME_OVERLAP_DIR"; then
+        RENAME_OVERLAP_READY=$(send_interactive_mcp_request overlap_second '{"jsonrpc":"2.0","id":7607,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"overlap_source(X)"}}}' 7607)
+        assert_true "overlap: second server has loaded the before state" test "$(rename_content_json "$RENAME_OVERLAP_READY" | jq -r '[.[].X] == ["item"]')" = "true"
+        RENAME_OVERLAP_FIRST=$(send_interactive_mcp_request overlap_first '{"jsonrpc":"2.0","id":7602,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"overlap_source","new_functor":"overlap_middle","arity":1}}}' 7602)
+        RENAME_OVERLAP_SECOND=$(send_interactive_mcp_request overlap_second '{"jsonrpc":"2.0","id":7603,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"overlap_middle","new_functor":"overlap_destination","arity":1}}}' 7603)
+        assert_equals "overlap: first public rename succeeds" "false" "$(jq -r '.result.isError' <<< "$RENAME_OVERLAP_FIRST")"
+        assert_equals "overlap: stale process refreshes and succeeds" "false" "$(jq -r '.result.isError' <<< "$RENAME_OVERLAP_SECOND")"
+        RENAME_OVERLAP_OLD=$(send_interactive_mcp_request overlap_second '{"jsonrpc":"2.0","id":7604,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"overlap_source(X)"}}}' 7604)
+        RENAME_OVERLAP_MIDDLE=$(send_interactive_mcp_request overlap_second '{"jsonrpc":"2.0","id":7605,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"overlap_middle(X)"}}}' 7605)
+        RENAME_OVERLAP_FINAL=$(send_interactive_mcp_request overlap_second '{"jsonrpc":"2.0","id":7606,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"overlap_destination(X)"}}}' 7606)
+        stop_interactive_mcp_server overlap_first
+        stop_interactive_mcp_server overlap_second
+
+        RENAME_SERIAL_DIR=$(mktemp -d)
+        RENAME_SERIAL_INPUT=$'{"jsonrpc":"2.0","id":7610,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"overlap_source(item)"}}}\n{"jsonrpc":"2.0","id":7611,"method":"tools/call","params":{"name":"define_rule","arguments":{"head":"overlap_view(X)","body":"overlap_source(X)"}}}\n{"jsonrpc":"2.0","id":7612,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"overlap_source","new_functor":"overlap_middle","arity":1}}}\n{"jsonrpc":"2.0","id":7613,"method":"tools/call","params":{"name":"rename_predicate","arguments":{"old_functor":"overlap_middle","new_functor":"overlap_destination","arity":1}}}\n{"jsonrpc":"2.0","id":7614,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"overlap_source(X)"}}}\n{"jsonrpc":"2.0","id":7615,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"overlap_middle(X)"}}}\n{"jsonrpc":"2.0","id":7616,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"overlap_destination(X)"}}}'
+        RENAME_SERIAL_RESPONSE=$(send_mcp_persist "$RENAME_SERIAL_INPUT" "$RENAME_SERIAL_DIR")
+        RENAME_OVERLAP_COUNTS="$(rename_query_count "$RENAME_OVERLAP_OLD"),$(rename_query_count "$RENAME_OVERLAP_MIDDLE"),$(rename_query_count "$RENAME_OVERLAP_FINAL")"
+        RENAME_SERIAL_COUNTS="$(rename_query_count "$(rename_response_for_id "$RENAME_SERIAL_RESPONSE" 7614)"),$(rename_query_count "$(rename_response_for_id "$RENAME_SERIAL_RESPONSE" 7615)"),$(rename_query_count "$(rename_response_for_id "$RENAME_SERIAL_RESPONSE" 7616)")"
+        assert_equals "overlap: concurrent final queries equal serial execution" "$RENAME_SERIAL_COUNTS" "$RENAME_OVERLAP_COUNTS"
+        assert_equals "overlap: only final identity remains" "0,0,1" "$RENAME_OVERLAP_COUNTS"
+        rm -rf "$RENAME_SERIAL_DIR"
+    else
+        assert_true "overlap lifecycle: second interactive server starts" false
+    fi
+else
+    assert_true "overlap lifecycle: first interactive server starts" false
+fi
+rename_stop_interactive_if_present overlap_first
+rename_stop_interactive_if_present overlap_second
+rm -rf "$RENAME_OVERLAP_DIR"
+trap - EXIT
 
 # Feature: B001
 # --- test_clear_context_memory_segment_regression ---

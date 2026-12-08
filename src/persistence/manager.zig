@@ -43,7 +43,7 @@ pub const PersistenceManager = struct {
 
         const wal_or_err = WriteAheadLog.init(allocator, owned, io);
         const wal = wal_or_err catch |err| switch (err) {
-            error.AccessDenied, error.PermissionDenied => {
+            error.AccessDenied, error.PermissionDenied, error.IsDir => {
                 return .{ .allocator = allocator, .dir_path = owned, .snapshot_dir_path = owned_snap, .wal = null, .status = .degraded, .io = io };
             },
             else => return err,
@@ -92,6 +92,12 @@ pub const PersistenceManager = struct {
     /// to prevent replay reconstructing a half-applied intermediate state.
     pub fn journalMutations(self: *PersistenceManager, entries: []const JournalEntry) !void {
         if (self.wal) |*w| try w.appendBatch(entries);
+    }
+
+    /// Recovery/compensation variant that repairs an interrupted final WAL
+    /// record before appending the corrective replacement batch.
+    pub fn journalMutationsRepairingTail(self: *PersistenceManager, entries: []const JournalEntry) !void {
+        if (self.wal) |*w| try w.appendBatchRepairingTail(entries);
     }
 
     pub fn saveSnapshot(self: *PersistenceManager, engine: *Engine, name: []const u8) !void {
@@ -171,6 +177,25 @@ test "init with non-writable path returns degraded manager" {
     var manager = try PersistenceManager.init(std.testing.allocator, "/proc/no_write_access_zpm", "/proc/no_write_access_zpm", std.testing.io);
     defer manager.deinit();
 
+    try std.testing.expectEqual(PersistenceStatus.degraded, manager.getStatus());
+}
+
+test "init with directory at WAL path returns degraded manager" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "journal.wal", .default_dir);
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path_len = try tmp.dir.realPathFile(std.testing.io, ".", &path_buf);
+    const dir_path = path_buf[0..dir_path_len];
+
+    var manager = try PersistenceManager.init(
+        std.testing.allocator,
+        dir_path,
+        dir_path,
+        std.testing.io,
+    );
+    defer manager.deinit();
     try std.testing.expectEqual(PersistenceStatus.degraded, manager.getStatus());
 }
 
