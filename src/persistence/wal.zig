@@ -44,6 +44,66 @@ const JournalEntryJson = struct {
     clause: []const u8,
 };
 
+const JournalLine = struct {
+    bytes: []const u8,
+    end_offset: usize,
+    unterminated: bool,
+};
+
+const JournalScanner = struct {
+    buffer: []const u8,
+    offset: usize = 0,
+    good_bytes: usize = 0,
+
+    fn next(self: *JournalScanner) ?JournalLine {
+        while (self.offset < self.buffer.len) {
+            const start = self.offset;
+            const relative_newline = std.mem.indexOfScalar(u8, self.buffer[start..], '\n');
+            const line_end = if (relative_newline) |relative| start + relative else self.buffer.len;
+            const has_newline = relative_newline != null;
+            const end_offset = if (has_newline) line_end + 1 else self.buffer.len;
+            self.offset = if (has_newline) end_offset else self.buffer.len + 1;
+
+            const bytes = self.buffer[start..line_end];
+            if (bytes.len == 0) {
+                self.good_bytes = end_offset;
+                continue;
+            }
+            return .{
+                .bytes = bytes,
+                .end_offset = end_offset,
+                .unterminated = !has_newline,
+            };
+        }
+        return null;
+    }
+
+    fn acknowledge(self: *JournalScanner, line: JournalLine) void {
+        self.good_bytes = line.end_offset;
+    }
+};
+
+const ParsedJournalLine = struct {
+    parsed: std.json.Parsed(JournalEntryJson),
+    operation: Operation,
+
+    fn deinit(self: *ParsedJournalLine) void {
+        self.parsed.deinit();
+    }
+};
+
+const JournalParseError = error{ OutOfMemory, InvalidJson, UnknownOperation };
+
+fn parseJournalLine(allocator: std.mem.Allocator, line: JournalLine) JournalParseError!ParsedJournalLine {
+    const parsed = std.json.parseFromSlice(JournalEntryJson, allocator, line.bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJson,
+    };
+    errdefer parsed.deinit();
+    const operation = Operation.parse(parsed.value.op) orelse return error.UnknownOperation;
+    return .{ .parsed = parsed, .operation = operation };
+}
+
 /// Mode for journal/lock files created via openat (rw-r--r--).
 const journal_file_mode: std.posix.mode_t = 0o644;
 
@@ -76,7 +136,9 @@ fn lockEx(fd: std.posix.fd_t) !void {
 /// Release the advisory lock. flock auto-releases on close(), so a missed
 /// unlock is non-fatal.
 fn unlock(fd: std.posix.fd_t) void {
-    _ = std.c.flock(fd, std.posix.LOCK.UN);
+    while (std.c.flock(fd, std.posix.LOCK.UN) != 0) {
+        if (std.c._errno().* != @backingInt(std.posix.E.INTR)) return;
+    }
 }
 
 /// Truncate the journal file to `n` bytes (torn-tail recovery).
@@ -134,6 +196,16 @@ pub const WriteAheadLog = struct {
     /// either all entries land in the journal or none do — no partial prefix
     /// that would leave replay reconstructing a half-applied mutation.
     pub fn appendBatch(self: *WriteAheadLog, entries: []const JournalEntry) !void {
+        return self.appendBatchInternal(entries, false);
+    }
+
+    /// Recovery and compensation must make a corrective batch reachable even
+    /// when a prior crash left a partial final JSON record.
+    pub fn appendBatchRepairingTail(self: *WriteAheadLog, entries: []const JournalEntry) !void {
+        return self.appendBatchInternal(entries, true);
+    }
+
+    fn appendBatchInternal(self: *WriteAheadLog, entries: []const JournalEntry, repair_tail: bool) !void {
         if (entries.len == 0) return; // skip the lock + fsync for an empty batch
 
         var aw: std.Io.Writer.Allocating = .init(self.allocator);
@@ -159,10 +231,36 @@ pub const WriteAheadLog = struct {
         // before we got the lock must not leave us writing the archived inode.
         try lockEx(self.lock_file.handle);
         defer unlock(self.lock_file.handle);
+        if (repair_tail) try self.repairTornTailLocked(dir);
         var file = try openAppendJournal(dir);
         defer file.close(self.io);
         try file.writeStreamingAll(self.io, buf);
         try file.sync(self.io);
+    }
+
+    /// Validate the existing JSONL prefix before appending. A crash may leave a
+    /// partial final record; appending after it would prevent replay from
+    /// processing later corrective batches because it stops at the torn line.
+    fn repairTornTailLocked(self: *WriteAheadLog, dir: std.Io.Dir) !void {
+        const buf = dir.readFileAlloc(self.io, "journal.wal", self.allocator, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        defer self.allocator.free(buf);
+
+        var scanner = JournalScanner{ .buffer = buf };
+        while (scanner.next()) |line| {
+            if (line.unterminated) {
+                try truncateJournal(self.io, dir, scanner.good_bytes);
+                return;
+            }
+            var parsed = parseJournalLine(self.allocator, line) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.CorruptJournal,
+            };
+            defer parsed.deinit();
+            scanner.acknowledge(line);
+        }
     }
 
     pub fn replay(self: *WriteAheadLog, engine: *Engine) !void {
@@ -183,45 +281,37 @@ pub const WriteAheadLog = struct {
         // the first unparseable/unknown-op line, truncate to the last good
         // record, warn, and return success. Trailing bytes after a crash- or
         // clobber-induced bad line are intentionally discarded for a usable boot.
-        var good_bytes: usize = 0; // end of the last fully-applied record (incl. its newline)
-        var iter = std.mem.splitScalar(u8, buf, '\n');
-        while (iter.next()) |line| {
-            // Offset past this line's newline (splitScalar yields buf subslices);
-            // capped at buf.len for a final line with no trailing newline.
-            const line_start = @intFromPtr(line.ptr) - @intFromPtr(buf.ptr);
-            const after_newline = @min(line_start + line.len + 1, buf.len);
-
-            if (line.len == 0) {
-                // Blank line: valid no-op; carry the watermark past it.
-                good_bytes = after_newline;
-                continue;
-            }
-
-            const parsed = std.json.parseFromSlice(
-                JournalEntryJson,
-                self.allocator,
-                line,
-                .{},
-            ) catch {
-                // First unparseable line => torn tail.
-                try truncateJournal(self.io, dir, good_bytes);
-                std.log.warn("WAL torn tail at byte {d}; truncated journal (trailing bytes discarded)", .{good_bytes});
+        var scanner = JournalScanner{ .buffer = buf };
+        while (scanner.next()) |line| {
+            var parsed = parseJournalLine(self.allocator, line) catch |err| {
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidJson, error.UnknownOperation => {
+                        try truncateJournal(self.io, dir, scanner.good_bytes);
+                        std.log.warn("WAL {s} at byte {d}; truncated journal (trailing bytes discarded)", .{
+                            if (err == error.InvalidJson) "torn tail" else "corrupt op",
+                            scanner.good_bytes,
+                        });
+                    },
+                }
                 return;
             };
             defer parsed.deinit();
 
-            const op = Operation.parse(parsed.value.op) orelse {
-                // Unknown op is also a corrupt record under torn-tail semantics.
-                try truncateJournal(self.io, dir, good_bytes);
-                std.log.warn("WAL corrupt op at byte {d}; truncated journal (trailing bytes discarded)", .{good_bytes});
-                return;
-            };
-            switch (op) {
-                .assert => try engine.assertFact(parsed.value.clause),
-                .retract => try engine.retractFact(parsed.value.clause),
-                .retractall => try engine.retractAll(parsed.value.clause),
+            // Replay accepts complete JSON at EOF. Seal that record under the
+            // lock so a later normal append starts a separate JSONL record.
+            if (line.unterminated) {
+                var journal = try openAppendJournal(dir);
+                defer journal.close(self.io);
+                try journal.writeStreamingAll(self.io, "\n");
+                try journal.sync(self.io);
             }
-            good_bytes = after_newline;
+            switch (parsed.operation) {
+                .assert => try engine.assertFact(parsed.parsed.value.clause),
+                .retract => try engine.retractFact(parsed.parsed.value.clause),
+                .retractall => try engine.retractAll(parsed.parsed.value.clause),
+            }
+            scanner.acknowledge(line);
         }
     }
 
@@ -557,6 +647,114 @@ test "appendBatch writes all entries atomically" {
     try std.testing.expect(std.mem.indexOf(u8, content, "alpha") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "beta") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "gamma") != null);
+}
+
+test "appendBatchRepairingTail rejects corruption before acknowledged entries" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+
+    const journal =
+        "{\"ts\":1,\"op\":\"assert\",\"clause\":\"item(first)\"}\n" ++
+        "not-valid-json\n" ++
+        "{\"ts\":2,\"op\":\"assert\",\"clause\":\"item(second)\"}\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "journal.wal", .data = journal });
+    const before_hash = std.hash.Wyhash.hash(0, journal);
+
+    var wal = try WriteAheadLog.init(std.testing.allocator, dir_path, std.testing.io);
+    defer wal.deinit();
+    const corrective = [_]JournalEntry{.{
+        .timestamp = 3,
+        .op = .retractall,
+        .clause = "item(_)",
+    }};
+    try std.testing.expectError(error.CorruptJournal, wal.appendBatchRepairingTail(&corrective));
+
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "journal.wal", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqual(journal.len, after.len);
+    try std.testing.expectEqual(before_hash, std.hash.Wyhash.hash(0, after));
+}
+
+test "appendBatchRepairingTail replaces a valid unterminated final record" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+
+    const unterminated = "{\"ts\":1,\"op\":\"assert\",\"clause\":\"item(torn)\"}";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "journal.wal", .data = unterminated });
+
+    var wal = try WriteAheadLog.init(std.testing.allocator, dir_path, std.testing.io);
+    defer wal.deinit();
+    const corrective = [_]JournalEntry{
+        .{ .timestamp = 2, .op = .retractall, .clause = "item(_)" },
+        .{ .timestamp = 2, .op = .assert, .clause = "item(corrected)." },
+    };
+    try wal.appendBatchRepairingTail(&corrective);
+
+    const engine = try Engine.init(.{}, std.testing.io);
+    defer engine.deinit();
+    try wal.replay(engine);
+    var corrected = try engine.query("item(corrected).");
+    defer corrected.deinit();
+    try std.testing.expectEqual(@as(usize, 1), corrected.solutions.len);
+    var torn = try engine.query("item(torn).");
+    defer torn.deinit();
+    try std.testing.expectEqual(@as(usize, 0), torn.solutions.len);
+}
+
+test "replay preserves a valid unterminated record across append and restart" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "journal.wal",
+        .data = "{\"ts\":1,\"op\":\"assert\",\"clause\":\"item(first)\"}",
+    });
+
+    var wal = try WriteAheadLog.init(std.testing.allocator, dir_path, std.testing.io);
+    defer wal.deinit();
+    {
+        const engine = try Engine.init(.{}, std.testing.io);
+        defer engine.deinit();
+        try wal.replay(engine);
+        try wal.append(.{ .timestamp = 2, .clause = "item(second)" });
+    }
+
+    const restarted = try Engine.init(.{}, std.testing.io);
+    defer restarted.deinit();
+    try wal.replay(restarted);
+    for ([_][]const u8{ "item(first)", "item(second)" }) |goal| {
+        var result = try restarted.query(goal);
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.solutions.len);
+    }
+}
+
+fn replayWithAllocationFailures(allocator: std.mem.Allocator) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_path);
+    const journal = "{\"ts\":1,\"op\":\"assert\",\"clause\":\"item(first)\"}\n";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "journal.wal", .data = journal });
+    var wal = try WriteAheadLog.init(allocator, dir_path, std.testing.io);
+    defer wal.deinit();
+    const engine = try Engine.init(.{}, std.testing.io);
+    defer engine.deinit();
+
+    const replay_result = wal.replay(engine);
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "journal.wal", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualStrings(journal, after);
+    try replay_result;
+}
+
+test "replay preserves valid journal bytes on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, replayWithAllocationFailures, .{});
 }
 
 test "concurrent writers do not clobber: every line is valid JSON and count matches" {

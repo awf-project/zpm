@@ -233,6 +233,24 @@ pub fn build(b: *std.Build) void {
     const run_registry_unit_tests = b.addRunArtifact(registry_unit_tests);
     test_step.dependOn(&run_registry_unit_tests.step);
 
+    const predicate_inventory_test_module = b.createModule(.{
+        .root_source_file = b.path("src/tools/predicate_inventory.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    predicate_inventory_test_module.addImport("mcp", mcp_dep.module("mcp"));
+    predicate_inventory_test_module.addImport("../prolog/engine.zig", engine_test_module);
+    predicate_inventory_test_module.addImport("../persistence/manager.zig", manager_test_module);
+    predicate_inventory_test_module.addImport("../persistence/wal.zig", wal_test_module);
+    predicate_inventory_test_module.addImport("../memory/registry.zig", registry_test_module);
+    predicate_inventory_test_module.addImport("term_utils", term_utils_module);
+    const predicate_inventory_unit_tests = b.addTest(.{
+        .root_module = predicate_inventory_test_module,
+    });
+    linkFfi(predicate_inventory_unit_tests, trealla);
+    const run_predicate_inventory_unit_tests = b.addRunArtifact(predicate_inventory_unit_tests);
+    test_step.dependOn(&run_predicate_inventory_unit_tests.step);
+
     // manifest module tests (F022) — early for tool dependencies
     const manifest_test_module = b.createModule(.{
         .root_source_file = b.path("src/mounts/manifest.zig"),
@@ -698,6 +716,23 @@ pub fn build(b: *std.Build) void {
     linkFfi(rename_predicate_unit_tests, trealla);
     const run_rename_predicate_unit_tests = b.addRunArtifact(rename_predicate_unit_tests);
     test_step.dependOn(&run_rename_predicate_unit_tests.step);
+
+    const transaction_test_module = b.createModule(.{
+        .root_source_file = b.path("src/persistence/transaction.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    transaction_test_module.addImport("../prolog/engine.zig", engine_test_module);
+    transaction_test_module.addImport("manager.zig", manager_test_module);
+    transaction_test_module.addImport("wal.zig", wal_test_module);
+    const transaction_unit_tests = b.addTest(.{
+        .root_module = transaction_test_module,
+    });
+    linkFfi(transaction_unit_tests, trealla);
+    const run_transaction_unit_tests = b.addRunArtifact(transaction_unit_tests);
+    test_step.dependOn(&run_transaction_unit_tests.step);
+
+    rename_predicate_test_module.addImport("../persistence/transaction.zig", transaction_test_module);
 }
 
 fn buildTrealla(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Step.Compile {
@@ -720,7 +755,10 @@ fn buildTrealla(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.l
     mod.addIncludePath(b.path("ffi/trealla/src"));
     mod.addIncludePath(b.path("ffi"));
 
-    const library_dir = b.root.joinString(b.allocator, "ffi/trealla/library") catch @panic("OOM");
+    const library_dir = b.root.joinString(b.allocator, "ffi/trealla/library") catch |err| {
+        std.debug.print("failed to resolve Trealla library path: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
     const lib_path = b.fmt("-DDEFAULT_LIBRARY_PATH=\"{s}\"", .{library_dir});
     const flags: []const []const u8 = &.{
         "-DUSE_OPENSSL=0",

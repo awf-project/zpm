@@ -24,6 +24,8 @@ var persistence_manager: ?*anyopaque = null;
 var memory_registry: ?*anyopaque = null;
 var kb_dir: ?[]const u8 = null;
 var mount_manifest: ?*anyopaque = null;
+var transaction_coordinator: ?*anyopaque = null;
+var observed_coordinator_generation: ?*anyopaque = null;
 
 pub fn setEngine(e: *Engine) void {
     g_engine = e;
@@ -74,6 +76,32 @@ pub fn clearMountManifest() void {
 pub fn getMountManifestAs(comptime T: type) ?*T {
     const mm = mount_manifest orelse return null;
     return @ptrCast(@alignCast(mm));
+}
+
+pub fn setTransactionCoordinator(coordinator: *anyopaque) void {
+    transaction_coordinator = coordinator;
+}
+
+pub fn clearTransactionCoordinator() void {
+    transaction_coordinator = null;
+}
+
+pub fn getTransactionCoordinatorAs(comptime T: type) ?*T {
+    const coordinator = transaction_coordinator orelse return null;
+    return @ptrCast(@alignCast(coordinator));
+}
+
+pub fn setObservedCoordinatorGeneration(generation: *anyopaque) void {
+    observed_coordinator_generation = generation;
+}
+
+pub fn clearObservedCoordinatorGeneration() void {
+    observed_coordinator_generation = null;
+}
+
+pub fn getObservedCoordinatorGenerationAs(comptime T: type) ?*T {
+    const generation = observed_coordinator_generation orelse return null;
+    return @ptrCast(@alignCast(generation));
 }
 
 pub fn setKbDir(dir: []const u8) void {
@@ -230,6 +258,44 @@ test "getEngine returns engine pointer after setEngine is called" {
     const result = getEngine();
     try std.testing.expect(result != null);
     try std.testing.expectEqual(&dummy, result.?);
+}
+
+test "transaction context stores coordinator and observed generation pointers" {
+    clearTransactionCoordinator();
+    clearObservedCoordinatorGeneration();
+    defer clearTransactionCoordinator();
+    defer clearObservedCoordinatorGeneration();
+
+    const DummyCoordinator = struct { marker: u8 };
+    const DummyGeneration = struct { value: u64 };
+    var coordinator = DummyCoordinator{ .marker = 1 };
+    var generation = DummyGeneration{ .value = 7 };
+
+    setTransactionCoordinator(@ptrCast(&coordinator));
+    setObservedCoordinatorGeneration(@ptrCast(&generation));
+
+    try std.testing.expectEqual(&coordinator, getTransactionCoordinatorAs(DummyCoordinator).?);
+    try std.testing.expectEqual(&generation, getObservedCoordinatorGenerationAs(DummyGeneration).?);
+}
+
+test "transaction context clears coordinator and observed generation pointers" {
+    const DummyCoordinator = struct {};
+    const DummyGeneration = struct {};
+    var coordinator = DummyCoordinator{};
+    var generation = DummyGeneration{};
+
+    clearTransactionCoordinator();
+    clearObservedCoordinatorGeneration();
+    try std.testing.expectEqual(@as(?*DummyCoordinator, null), getTransactionCoordinatorAs(DummyCoordinator));
+    try std.testing.expectEqual(@as(?*DummyGeneration, null), getObservedCoordinatorGenerationAs(DummyGeneration));
+
+    setTransactionCoordinator(@ptrCast(&coordinator));
+    setObservedCoordinatorGeneration(@ptrCast(&generation));
+    clearTransactionCoordinator();
+    clearObservedCoordinatorGeneration();
+
+    try std.testing.expectEqual(@as(?*DummyCoordinator, null), getTransactionCoordinatorAs(DummyCoordinator));
+    try std.testing.expectEqual(@as(?*DummyGeneration, null), getObservedCoordinatorGenerationAs(DummyGeneration));
 }
 
 test "getMemoryRegistryAs returns null when clearMemoryRegistry was called" {

@@ -70,6 +70,18 @@ assert_exit_code() {
     fi
 }
 
+DISCOVERED_SCENARIO_COUNT=0
+
+assert_scenario_discovered() {
+    local script_path="$1" label="$2" marker match_count
+    marker=$(printf 'echo "Test: %s"' "$label")
+    if ! match_count=$(grep -cFx -- "$marker" "$script_path"); then
+        match_count=0
+    fi
+    assert_equals "scenario discovery: $label" "1" "$match_count"
+    DISCOVERED_SCENARIO_COUNT=$((DISCOVERED_SCENARIO_COUNT + match_count))
+}
+
 test_summary() {
     echo ""
     TOTAL=$((PASS + FAIL))
@@ -90,6 +102,152 @@ mcp_frames() {
         "io.modelcontextprotocol/clientInfo": {"name":"zpm-tests","version":"1"},
         "io.modelcontextprotocol/clientCapabilities": {}
     } + (.params._meta // {}))' <<< "$1"
+}
+
+declare -A INTERACTIVE_MCP_PID=()
+declare -A INTERACTIVE_MCP_DIR=()
+declare -A INTERACTIVE_MCP_REQUEST_FD=()
+declare -A INTERACTIVE_MCP_RESPONSE_FD=()
+
+start_interactive_mcp_server() {
+    local handle="$1" project_dir="$2" helper_dir request_fifo response_fifo request_fd response_fd pid
+
+    if [[ -v "INTERACTIVE_MCP_PID[$handle]" ]]; then
+        printf 'interactive MCP handle is already active: %s\n' "$handle" >&2
+        return 1
+    fi
+
+    helper_dir=$(mktemp -d "${TMPDIR:-/tmp}/zpm-mcp-${handle}.XXXXXX")
+    request_fifo="$helper_dir/request.fifo"
+    response_fifo="$helper_dir/response.fifo"
+    mkdir -p "$project_dir/.zpm/data" "$project_dir/.zpm/kb/default"
+    if [ ! -e "$project_dir/.zpm/kb/default/knowledge.pl" ]; then
+        printf ':- module(default, []).\n' > "$project_dir/.zpm/kb/default/knowledge.pl"
+    fi
+    mkfifo "$request_fifo" "$response_fifo"
+
+    # Read/write opens keep both FIFOs available while the child opens its ends.
+    exec {request_fd}<>"$request_fifo"
+    exec {response_fd}<>"$response_fifo"
+    (
+        cd "$project_dir"
+        exec "$BINARY" serve < "$request_fifo" > "$response_fifo" 2> "$helper_dir/server.stderr"
+    ) &
+    pid=$!
+
+    INTERACTIVE_MCP_PID["$handle"]="$pid"
+    INTERACTIVE_MCP_DIR["$handle"]="$helper_dir"
+    INTERACTIVE_MCP_REQUEST_FD["$handle"]="$request_fd"
+    INTERACTIVE_MCP_RESPONSE_FD["$handle"]="$response_fd"
+}
+
+send_interactive_mcp_request() {
+    local handle="$1" request_json="$2" expected_id="$3"
+    local request_fd response_fd pid helper_dir response_id_path request_id frame response response_id deadline
+
+    if [[ ! -v "INTERACTIVE_MCP_PID[$handle]" ]]; then
+        printf 'interactive MCP handle is not active: %s\n' "$handle" >&2
+        return 1
+    fi
+    if ! [[ "$expected_id" =~ ^[1-9][0-9]*$ ]]; then
+        printf 'interactive MCP expected ID must be a positive integer: %s\n' "$expected_id" >&2
+        return 1
+    fi
+    request_id=$(jq -er '.id | select(type == "number") | tostring' <<< "$request_json") || return 1
+    if [ "$request_id" != "$expected_id" ]; then
+        printf 'interactive MCP request ID does not match expected ID: %s\n' "$expected_id" >&2
+        return 1
+    fi
+    request_fd="${INTERACTIVE_MCP_REQUEST_FD[$handle]}"
+    response_fd="${INTERACTIVE_MCP_RESPONSE_FD[$handle]}"
+    pid="${INTERACTIVE_MCP_PID[$handle]}"
+    helper_dir="${INTERACTIVE_MCP_DIR[$handle]}"
+    response_id_path="$helper_dir/response-id-$expected_id"
+    # Command substitution runs this helper in a subshell, so the helper-owned
+    # directory is the durable per-handle acknowledgement registry.
+    if [ -e "$response_id_path" ]; then
+        printf 'interactive MCP duplicate request ID: %s\n' "$expected_id" >&2
+        return 1
+    fi
+    frame=$(mcp_frames "$request_json") || return 1
+    printf '%s\n' "$frame" >&"$request_fd"
+
+    deadline=$((SECONDS + TIMEOUT))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            printf 'interactive MCP server exited before response ID %s\n' "$expected_id" >&2
+            return 1
+        fi
+        if IFS= read -r -t 0.1 -u "$response_fd" response; then
+            if ! jq -e . >/dev/null 2>&1 <<< "$response"; then
+                printf 'interactive MCP received malformed response\n' >&2
+                return 1
+            fi
+            response_id=$(jq -er '.id | select(. != null) | tostring' <<< "$response") || {
+                printf 'interactive MCP received a null response ID\n' >&2
+                return 1
+            }
+            if [ "$response_id" = "0" ]; then
+                printf 'interactive MCP received zero response ID\n' >&2
+                return 1
+            fi
+            if [ "$response_id" != "$expected_id" ]; then
+                printf 'interactive MCP received mismatched response ID: %s\n' "$response_id" >&2
+                return 1
+            fi
+            response_id_path="$helper_dir/response-id-$response_id"
+            if ! mkdir "$response_id_path"; then
+                if [ -e "$response_id_path" ]; then
+                    printf 'interactive MCP received duplicate response ID: %s\n' "$response_id" >&2
+                else
+                    printf 'interactive MCP could not record response ID: %s\n' "$response_id" >&2
+                fi
+                return 1
+            fi
+            printf '%s\n' "$response"
+            return 0
+        fi
+    done
+
+    printf 'interactive MCP timed out waiting for response ID %s\n' "$expected_id" >&2
+    return 1
+}
+
+stop_interactive_mcp_server() {
+    local handle="$1" pid request_fd response_fd helper_dir deadline
+
+    if [[ ! -v "INTERACTIVE_MCP_PID[$handle]" ]]; then
+        return 0
+    fi
+
+    pid="${INTERACTIVE_MCP_PID[$handle]}"
+    request_fd="${INTERACTIVE_MCP_REQUEST_FD[$handle]}"
+    response_fd="${INTERACTIVE_MCP_RESPONSE_FD[$handle]}"
+    helper_dir="${INTERACTIVE_MCP_DIR[$handle]}"
+    exec {request_fd}>&-
+    exec {response_fd}>&-
+
+    deadline=$((SECONDS + TIMEOUT))
+    while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+        sleep 0.02
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid"
+        deadline=$((SECONDS + TIMEOUT))
+        while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+            sleep 0.02
+        done
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid"
+    fi
+    if ! wait "$pid" 2>/dev/null; then
+        :
+    fi
+
+    unset 'INTERACTIVE_MCP_PID[$handle]' 'INTERACTIVE_MCP_DIR[$handle]'
+    unset 'INTERACTIVE_MCP_REQUEST_FD[$handle]' 'INTERACTIVE_MCP_RESPONSE_FD[$handle]'
+    rm -rf -- "$helper_dir"
 }
 
 send_mcp_persist() {
