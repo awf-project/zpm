@@ -10,7 +10,7 @@ FAIL=0
 
 # Read the canonical project version from build.zig.zon so tests track the
 # single source of truth instead of hardcoding a literal.
-ZPM_VERSION="$(awk -F '"' '/^\s*\.version = /{print $2; exit}' "$(dirname "$0")/../build.zig.zon")"
+ZPM_VERSION="$(awk -F '"' '/^[[:space:]]*\.version = /{print $2; exit}' "$(dirname "$0")/../build.zig.zon")"
 
 red()   { printf '\033[31m%s\033[0m\n' "$1"; }
 green() { printf '\033[32m%s\033[0m\n' "$1"; }
@@ -262,6 +262,14 @@ send_mcp() {
     tmpdir=$(mktemp -d)
     send_mcp_persist "$1" "$tmpdir"
     rm -rf "$tmpdir"
+}
+
+capture_cli_streams() {
+    local stdout_path="$1" stderr_path="$2"
+    shift 2
+
+    CLI_EXIT=0
+    "$BINARY" "$@" >"$stdout_path" 2>"$stderr_path" || CLI_EXIT=$?
 }
 
 # Run `$BINARY $@`, capture combined stdout+stderr into $CLI_OUTPUT, exit code into $CLI_EXIT.

@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Feature: B005
+
 # Feature: zig-cli reclaim refactor (refactor/reclaim-zig-cli)
 # End-to-end CLI tests covering help, version, error paths, and tool dispatch.
 . "$(dirname "$0")/test_helpers.sh"
 
 BINARY="$(cd "$(dirname "${1:-zig-out/bin/zpm}")" && pwd)/$(basename "${1:-zig-out/bin/zpm}")"
+
+assert_scenario_discovered "$0" "zpm version writes the canonical version to stdout"
+assert_scenario_discovered "$0" "zpm version help describes the command"
 
 # Track every temp dir so a Ctrl-C or set -e abort doesn't leak them.
 TEMP_DIRS=()
@@ -49,18 +52,37 @@ echo "Test: zpm --help prints help"
 capture_cli --help
 assert_exit_code "exit 0" "$CLI_EXIT" 0
 assert_contains "shows COMMANDS section" "$CLI_OUTPUT" "COMMANDS"
+assert_true "command list includes version" grep -Eq '^[[:space:]]+version[[:space:]]' <<<"$CLI_OUTPUT"
 
-echo "Test: zpm version subcommand prints version"
-capture_cli version
-assert_exit_code "exit 0" "$CLI_EXIT" 0
-assert_contains "version line begins with 'zpm '" "$CLI_OUTPUT" "zpm "
-assert_contains "version line contains $ZPM_VERSION" "$CLI_OUTPUT" "$ZPM_VERSION"
+echo "Test: zpm version writes the canonical version to stdout"
+VERSION_DIR=$(mktemp -d)
+TEMP_DIRS+=("$VERSION_DIR")
+VERSION_STDOUT="$VERSION_DIR/stdout"
+VERSION_STDERR="$VERSION_DIR/stderr"
+VERSION_EXPECTED="$VERSION_DIR/expected"
+printf 'zpm %s\n' "$ZPM_VERSION" >"$VERSION_EXPECTED"
+pushd "$VERSION_DIR" >/dev/null
+capture_cli_streams "$VERSION_STDOUT" "$VERSION_STDERR" version
+popd >/dev/null
+assert_exit_code "version exits 0" "$CLI_EXIT" 0
+assert_true "version stdout is the exact canonical line" cmp -s "$VERSION_EXPECTED" "$VERSION_STDOUT"
+assert_true "version stderr is empty" test ! -s "$VERSION_STDERR"
+
+echo "Test: zpm version help describes the command"
+pushd "$VERSION_DIR" >/dev/null
+capture_cli_streams "$VERSION_STDOUT" "$VERSION_STDERR" version --help
+popd >/dev/null
+assert_exit_code "version help exits 0" "$CLI_EXIT" 0
+assert_true "version help shows usage" grep -qF "USAGE:" "$VERSION_STDOUT"
+assert_true "version help shows the command" grep -Eq '^[[:space:]]+zpm version([[:space:]]|$)' "$VERSION_STDOUT"
+assert_true "version help shows the description" grep -qF "Print zpm version and exit" "$VERSION_STDOUT"
+assert_true "version help stderr is empty" test ! -s "$VERSION_STDERR"
 
 # --- Subcommand error paths (zig-cli driven; stderr is silently dropped by a
 #     known zig-cli flush bug, so we only assert exit codes here, not text). ---
 
 echo "Test: unknown subcommand"
-capture_cli bogus
+capture_cli_streams /dev/null /dev/null bogus
 assert_exit_code "exit 1" "$CLI_EXIT" 1
 
 echo "Test: tool with missing required arg"
@@ -100,7 +122,6 @@ case "$CLI_OUTPUT" in
     *) red "  FAIL: JSON output does not begin with { or [: '$CLI_OUTPUT'"; FAIL=$((FAIL+1)) ;;
 esac
 
-# Feature: F021
 # --- Memory management CLI tests ---
 
 echo "Test: zpm memory create --name creates a named memory module (F021/US1)"
@@ -142,7 +163,6 @@ capture_cli memory unmount --name feature_auth
 popd >/dev/null
 assert_exit_code "zpm memory unmount exits 0" "$CLI_EXIT" 0
 
-# Feature: F022
 # --- Persistent mount manifest (.zpm/mounts.json) ---
 
 echo "Test: mount mode survives CLI restart (F022/US1)"
@@ -215,7 +235,7 @@ for NAME in default feature_alpha feature_beta; do
     assert_equals "migrated manifest includes $NAME" "$NAME" "$FOUND"
 done
 
-# Feature: F022 — get-kb-overview CLI subcommand
+# --- get-kb-overview CLI subcommand
 
 echo "Test: zpm get-kb-overview CLI subcommand responds with valid JSON over STDIO"
 capture_cli_in_zpm_dir get-kb-overview
