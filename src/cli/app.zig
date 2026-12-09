@@ -24,7 +24,18 @@ pub fn buildApp(runner: *cli.AppRunner) !cli.App {
 }
 
 fn versionAction() anyerror!void {
-    std.debug.print("zpm " ++ version ++ "\n", .{});
+    var threaded: std.Io.Threaded = .init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+
+    const stdout = std.Io.File.stdout();
+    var buffer: [64]u8 = undefined;
+    var stdout_writer = stdout.writer(threaded.io(), &buffer);
+    try writeVersionOutput(&stdout_writer.interface);
+}
+
+fn writeVersionOutput(writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    try writer.writeAll("zpm " ++ version ++ "\n");
+    try writer.flush();
 }
 
 fn assembleCommands(runner: *cli.AppRunner) ![]cli.Command {
@@ -73,8 +84,35 @@ fn makeTestInit(arena: *std.heap.ArenaAllocator, environ_map: *std.process.Envir
     };
 }
 
-test "versionAction returns without error" {
-    try versionAction();
+test "version output writes exact canonical line to writer" {
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+
+    try writeVersionOutput(&output.writer);
+
+    try std.testing.expectEqualStrings("zpm " ++ version ++ "\n", output.written());
+}
+
+test "version output propagates writer failure" {
+    var writer: std.Io.Writer = .failing;
+
+    try std.testing.expectError(error.WriteFailed, writeVersionOutput(&writer));
+}
+
+test "version output propagates flush failure" {
+    const expected = "zpm " ++ version ++ "\n";
+    var buffer: [expected.len]u8 = undefined;
+    const Callbacks = struct {
+        fn flush(_: *std.Io.Writer) std.Io.Writer.Error!void {
+            return error.WriteFailed;
+        }
+    };
+    var writer: std.Io.Writer = .{
+        .buffer = &buffer,
+        .vtable = &.{ .drain = std.Io.Writer.unreachableDrain, .flush = Callbacks.flush },
+    };
+    try std.testing.expectError(error.WriteFailed, writeVersionOutput(&writer));
+    try std.testing.expectEqualStrings(expected, writer.buffered());
 }
 
 test "buildApp returns app with correct number of subcommands" {

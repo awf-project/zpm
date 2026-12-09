@@ -21,7 +21,7 @@ assert_scenario_discovered "$0" "predicate rename rejects invalid arguments thro
 assert_scenario_discovered "$0" "overlapping predicate renames refresh stale processes and serialize"
 assert_true "scenario discovery selects at least one required scenario" test "$DISCOVERED_SCENARIO_COUNT" -gt 0
 
-# --- Test 1: Server discovery returns correct server info ---
+# --- Server discovery returns correct server info ---
 echo "Test: Server discovery"
 DISCOVER_REQ='{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}'
 RESPONSE=$(send_mcp "$DISCOVER_REQ")
@@ -40,7 +40,7 @@ LEGACY_RESPONSE=$(send_mcp '{"jsonrpc":"2.0","id":9,"method":"initialize","param
 assert_equals "retired initialize method returns Method not found" '-32601' \
     "$(jq -r 'select(.id == 9) | .error.code' <<< "$LEGACY_RESPONSE")"
 
-# --- Test 2: tools/list returns echo tool with schema ---
+# --- tools/list returns echo tool with schema ---
 echo "Test: Tool discovery via tools/list"
 TOOLSLIST_INPUT="{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
 RESPONSE=$(send_mcp "$TOOLSLIST_INPUT")
@@ -76,7 +76,7 @@ for TOOL_NAME in "${MEMORY_AWARE_TOOLS[@]}"; do
     assert_equals "tools/list $TOOL_NAME: memory is not required" "false" "$MEMORY_REQUIRED"
 done
 
-# --- Test 3: tools/call echo returns the message ---
+# --- tools/call echo returns the message ---
 echo "Test: Echo tool invocation"
 ECHO_INPUT="{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"message\":\"functional test\"}}}"
 RESPONSE=$(send_mcp "$ECHO_INPUT")
@@ -93,7 +93,7 @@ ERROR_LINE=$(echo "$RESPONSE" | grep '"id":4')
 
 assert_contains "missing arg returns isError true" "$ERROR_LINE" '"isError":true'
 
-# --- Test 5: Graceful shutdown on EOF ---
+# --- Graceful shutdown on EOF ---
 echo "Test: Graceful shutdown on STDIO close"
 SHUTDOWN_TMPDIR=$(mktemp -d)
 mkdir -p "$SHUTDOWN_TMPDIR/.zpm/data" "$SHUTDOWN_TMPDIR/.zpm/kb"
@@ -102,7 +102,7 @@ EXIT_CODE=$?
 rm -rf "$SHUTDOWN_TMPDIR"
 assert_exit_code "exits with code 0 on EOF" "$EXIT_CODE" 0
 
-# --- Test 6: remember_fact asserts a fact and returns success ---
+# ---remember_fact asserts a fact and returns success ---
 echo "Test: remember_fact tool invocation"
 REMEMBER_INPUT="{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"user_prefers(dark_mode)\"}}}"
 RESPONSE=$(send_mcp "$REMEMBER_INPUT")
@@ -111,7 +111,7 @@ REMEMBER_LINE=$(echo "$RESPONSE" | grep '"id":6')
 assert_contains "remember_fact returns success" "$REMEMBER_LINE" '"isError":false'
 assert_contains "remember_fact confirms asserted fact" "$REMEMBER_LINE" 'user_prefers(dark_mode)'
 
-# --- Test 7: remember_fact with missing fact key returns error ---
+# --- remember_fact with missing fact key returns error ---
 echo "Test: remember_fact missing argument error"
 MISSING_FACT_INPUT="{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{}}}"
 RESPONSE=$(send_mcp "$MISSING_FACT_INPUT")
@@ -119,7 +119,7 @@ MISSING_FACT_LINE=$(echo "$RESPONSE" | grep '"id":7')
 
 assert_contains "missing fact key returns isError true" "$MISSING_FACT_LINE" '"isError":true'
 
-# --- Test 8: define_rule asserts a rule and returns success ---
+# --- define_rule asserts a rule and returns success ---
 echo "Test: define_rule tool invocation"
 DEFINE_RULE_INPUT="{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"define_rule\",\"arguments\":{\"head\":\"mortal(X)\",\"body\":\"human(X)\"}}}"
 RESPONSE=$(send_mcp "$DEFINE_RULE_INPUT")
@@ -128,7 +128,7 @@ DEFINE_RULE_LINE=$(echo "$RESPONSE" | grep '"id":8')
 assert_contains "define_rule returns success" "$DEFINE_RULE_LINE" '"isError":false'
 assert_contains "define_rule confirms asserted rule head" "$DEFINE_RULE_LINE" 'mortal(X)'
 
-# --- Test 9: define_rule with missing arguments returns error ---
+# --- define_rule with missing arguments returns error ---
 echo "Test: define_rule missing argument error"
 MISSING_RULE_INPUT="{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"define_rule\",\"arguments\":{}}}"
 RESPONSE=$(send_mcp "$MISSING_RULE_INPUT")
@@ -136,7 +136,7 @@ MISSING_RULE_LINE=$(echo "$RESPONSE" | grep '"id":9')
 
 assert_contains "missing rule arguments returns isError true" "$MISSING_RULE_LINE" '"isError":true'
 
-# --- Test 10: query_logic returns solutions for matching facts ---
+# --- query_logic returns solutions for matching facts ---
 echo "Test: query_logic tool invocation with matching facts"
 QUERY_FACTS_INPUT="{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"fruit(apple)\"}}}
 {\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"fruit(banana)\"}}}
@@ -148,7 +148,7 @@ assert_contains "query_logic returns success" "$QUERY_LINE" '"isError":false'
 assert_contains "query_logic returns apple binding" "$QUERY_LINE" 'apple'
 assert_contains "query_logic returns banana binding" "$QUERY_LINE" 'banana'
 
-# --- Test 11: query_logic returns empty array when no facts match ---
+# --- query_logic returns empty array when no facts match ---
 echo "Test: query_logic with no matching facts returns empty array"
 QUERY_EMPTY_INPUT="{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"query_logic\",\"arguments\":{\"goal\":\"nonexistent_pred(X)\"}}}"
 RESPONSE=$(send_mcp "$QUERY_EMPTY_INPUT")
@@ -157,7 +157,7 @@ QUERY_EMPTY_LINE=$(echo "$RESPONSE" | grep '"id":13')
 assert_contains "query_logic empty result is not an error" "$QUERY_EMPTY_LINE" '"isError":false'
 assert_contains "query_logic empty result returns empty array" "$QUERY_EMPTY_LINE" '[]'
 
-# --- Test 12: query_logic with missing goal argument returns error ---
+# --- query_logic with missing goal argument returns error ---
 echo "Test: query_logic missing goal argument error"
 QUERY_MISSING_INPUT="{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"query_logic\",\"arguments\":{}}}"
 RESPONSE=$(send_mcp "$QUERY_MISSING_INPUT")
@@ -165,7 +165,7 @@ QUERY_MISSING_LINE=$(echo "$RESPONSE" | grep '"id":14')
 
 assert_contains "missing goal returns isError true" "$QUERY_MISSING_LINE" '"isError":true'
 
-# --- Test 12b: query_logic with syntactically invalid goal returns empty result ---
+# --- query_logic with syntactically invalid goal returns empty result ---
 echo "Test: query_logic with invalid syntax returns empty result"
 QUERY_INVALID_INPUT="{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"query_logic\",\"arguments\":{\"goal\":\"contributor(X,\"}}}"
 RESPONSE=$(send_mcp "$QUERY_INVALID_INPUT")
@@ -173,7 +173,7 @@ QUERY_INVALID_LINE=$(echo "$RESPONSE" | grep '"id":22')
 
 assert_contains "invalid syntax returns error" "$QUERY_INVALID_LINE" '"isError":true'
 
-# --- Test 13: trace_dependency returns reachable nodes for transitive dependency chain ---
+# --- trace_dependency returns reachable nodes for transitive dependency chain ---
 echo "Test: trace_dependency tool invocation with transitive dependencies"
 TRACE_CHAIN_INPUT="{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"depends_on(a, b)\"}}}
 {\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"depends_on(b, c)\"}}}
@@ -187,7 +187,7 @@ assert_contains "trace_dependency returns success" "$TRACE_LINE" '"isError":fals
 assert_contains "trace_dependency returns direct dependency b" "$TRACE_LINE" '\"b\"'
 assert_contains "trace_dependency returns transitive dependency c" "$TRACE_LINE" '\"c\"'
 
-# --- Test 14: trace_dependency returns empty array for isolated node ---
+# --- trace_dependency returns empty array for isolated node ---
 echo "Test: trace_dependency with isolated node returns empty array"
 TRACE_EMPTY_INPUT="{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"trace_dependency\",\"arguments\":{\"start_node\":\"isolated\"}}}"
 RESPONSE=$(send_mcp "$TRACE_EMPTY_INPUT")
@@ -196,7 +196,7 @@ TRACE_EMPTY_LINE=$(echo "$RESPONSE" | grep '"id":20')
 assert_contains "trace_dependency isolated node is not an error" "$TRACE_EMPTY_LINE" '"isError":false'
 assert_contains "trace_dependency isolated node returns empty array" "$TRACE_EMPTY_LINE" '[]'
 
-# --- Test 15: trace_dependency with missing start_node argument returns error ---
+# --- trace_dependency with missing start_node argument returns error ---
 echo "Test: trace_dependency missing start_node argument error"
 TRACE_MISSING_INPUT="{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"trace_dependency\",\"arguments\":{}}}"
 RESPONSE=$(send_mcp "$TRACE_MISSING_INPUT")
@@ -204,7 +204,7 @@ TRACE_MISSING_LINE=$(echo "$RESPONSE" | grep '"id":21')
 
 assert_contains "missing start_node returns isError true" "$TRACE_MISSING_LINE" '"isError":true'
 
-# --- Test 16: trace_dependency with injection attempt returns error ---
+# --- trace_dependency with injection attempt returns error ---
 echo "Test: trace_dependency rejects Prolog injection attempt"
 TRACE_INJECT_INPUT="{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"trace_dependency\",\"arguments\":{\"start_node\":\"a), halt(0\"}}}"
 RESPONSE=$(send_mcp "$TRACE_INJECT_INPUT")
@@ -212,7 +212,7 @@ TRACE_INJECT_LINE=$(echo "$RESPONSE" | grep '"id":23')
 
 assert_contains "injection attempt returns isError true" "$TRACE_INJECT_LINE" '"isError":true'
 
-# --- Test 17: verify_consistency returns no violations for empty knowledge base ---
+# --- verify_consistency returns no violations for empty knowledge base ---
 echo "Test: verify_consistency with empty knowledge base"
 VERIFY_EMPTY_INPUT="{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"verify_consistency\",\"arguments\":{}}}"
 RESPONSE=$(send_mcp "$VERIFY_EMPTY_INPUT")
@@ -221,7 +221,7 @@ VERIFY_LINE=$(echo "$RESPONSE" | grep '"id":24')
 assert_contains "verify_consistency is not an error" "$VERIFY_LINE" '"isError":false'
 assert_contains "verify_consistency returns empty violations array" "$VERIFY_LINE" '\"violations\":[]'
 
-# --- Test 18: verify_consistency detects integrity violation ---
+# --- verify_consistency detects integrity violation ---
 echo "Test: verify_consistency with integrity_violation rule fires"
 VERIFY_VIOLATION_INPUT="{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"risky(deploy_v3)\"}}}
 {\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"tools/call\",\"params\":{\"name\":\"define_rule\",\"arguments\":{\"head\":\"integrity_violation(X)\",\"body\":\"risky(X)\"}}}
@@ -232,7 +232,7 @@ VERIFY_VIOLATION_LINE=$(echo "$RESPONSE" | grep '"id":27')
 assert_contains "verify_consistency with violation is not an error" "$VERIFY_VIOLATION_LINE" '"isError":false'
 assert_contains "verify_consistency returns deploy_v3 as violation" "$VERIFY_VIOLATION_LINE" 'deploy_v3'
 
-# --- Test 19: explain_why returns proof tree for asserted fact ---
+# --- explain_why returns proof tree for asserted fact ---
 echo "Test: explain_why with provable fact"
 EXPLAIN_INPUT="{\"jsonrpc\":\"2.0\",\"id\":28,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"risky(deploy_v3)\"}}}
 {\"jsonrpc\":\"2.0\",\"id\":29,\"method\":\"tools/call\",\"params\":{\"name\":\"explain_why\",\"arguments\":{\"fact\":\"risky(deploy_v3)\"}}}"
@@ -243,7 +243,7 @@ assert_contains "explain_why is not an error" "$EXPLAIN_LINE" '"isError":false'
 assert_contains "explain_why returns proven true" "$EXPLAIN_LINE" '\"proven\":true'
 assert_contains "explain_why includes fact in proof" "$EXPLAIN_LINE" 'risky(deploy_v3)'
 
-# --- Test 20: explain_why returns proven false for unprovable fact ---
+# --- explain_why returns proven false for unprovable fact ---
 echo "Test: explain_why with unprovable fact"
 EXPLAIN_UNPROVABLE_INPUT="{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"explain_why\",\"arguments\":{\"fact\":\"unknown_fact(x)\"}}}"
 RESPONSE=$(send_mcp "$EXPLAIN_UNPROVABLE_INPUT")
@@ -252,7 +252,7 @@ EXPLAIN_UNPROVABLE_LINE=$(echo "$RESPONSE" | grep '"id":30')
 assert_contains "explain_why unprovable is not an error" "$EXPLAIN_UNPROVABLE_LINE" '"isError":false'
 assert_contains "explain_why returns proven false" "$EXPLAIN_UNPROVABLE_LINE" '\"proven\":false'
 
-# --- Test 21: explain_why with missing fact argument returns error ---
+# --- explain_why with missing fact argument returns error ---
 echo "Test: explain_why missing fact argument error"
 EXPLAIN_MISSING_INPUT="{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"explain_why\",\"arguments\":{}}}"
 RESPONSE=$(send_mcp "$EXPLAIN_MISSING_INPUT")
@@ -260,7 +260,7 @@ EXPLAIN_MISSING_LINE=$(echo "$RESPONSE" | grep '"id":31')
 
 assert_contains "missing fact argument returns isError true" "$EXPLAIN_MISSING_LINE" '"isError":true'
 
-# --- Test 22: explain_why returns proof tree for rule-derived fact ---
+# --- explain_why returns proof tree for rule-derived fact ---
 echo "Test: explain_why with rule-derived fact returns proof tree"
 EXPLAIN_RULE_INPUT="{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"parent(alice, bob)\"}}}
 {\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"define_rule\",\"arguments\":{\"head\":\"ancestor(X, Y)\",\"body\":\"parent(X, Y)\"}}}
@@ -272,7 +272,7 @@ assert_contains "explain_why rule-derived is not an error" "$EXPLAIN_RULE_LINE" 
 assert_contains "explain_why rule-derived returns proven true" "$EXPLAIN_RULE_LINE" '\"proven\":true'
 assert_contains "explain_why rule-derived has non-empty children" "$EXPLAIN_RULE_LINE" '\"children\":[{'
 
-# --- Test 23: get_knowledge_schema returns empty list for empty knowledge base ---
+# --- get_knowledge_schema returns empty list for empty knowledge base ---
 echo "Test: get_knowledge_schema with empty knowledge base"
 SCHEMA_EMPTY_INPUT="{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"tools/call\",\"params\":{\"name\":\"get_knowledge_schema\",\"arguments\":{}}}"
 RESPONSE=$(send_mcp "$SCHEMA_EMPTY_INPUT")
@@ -282,7 +282,7 @@ assert_contains "get_knowledge_schema empty KB is not an error" "$SCHEMA_EMPTY_L
 assert_contains "get_knowledge_schema empty KB returns empty predicates" "$SCHEMA_EMPTY_LINE" '\"predicates\":[]'
 assert_contains "get_knowledge_schema empty KB returns total 0" "$SCHEMA_EMPTY_LINE" '\"total\":0'
 
-# --- Test 24: get_knowledge_schema returns predicates after asserting facts ---
+# --- get_knowledge_schema returns predicates after asserting facts ---
 echo "Test: get_knowledge_schema returns asserted predicates with name and arity"
 SCHEMA_FACTS_INPUT="{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"user_prefers(dark_mode)\"}}}
 {\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"depends_on(a, b)\"}}}
@@ -298,7 +298,7 @@ assert_contains "get_knowledge_schema returns depends_on predicate" "$SCHEMA_FAC
 assert_contains "get_knowledge_schema returns arity 2 for depends_on" "$SCHEMA_FACTS_LINE" '\"arity\":2'
 assert_contains "get_knowledge_schema returns total 2" "$SCHEMA_FACTS_LINE" '\"total\":2'
 
-# --- Test 25: get_knowledge_schema shows type:both for mixed fact+rule predicate ---
+# --- get_knowledge_schema shows type:both for mixed fact+rule predicate ---
 echo "Test: get_knowledge_schema classifies mixed fact+rule predicate as type both"
 SCHEMA_BOTH_INPUT="{\"jsonrpc\":\"2.0\",\"id\":39,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"path(a, b)\"}}}
 {\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"define_rule\",\"arguments\":{\"head\":\"path(X, Z)\",\"body\":\"path(X, Y), path(Y, Z)\"}}}
@@ -309,8 +309,7 @@ SCHEMA_BOTH_LINE=$(echo "$RESPONSE" | grep '"id":41')
 assert_contains "get_knowledge_schema both is not an error" "$SCHEMA_BOTH_LINE" '"isError":false'
 assert_contains "get_knowledge_schema classifies path/2 as both" "$SCHEMA_BOTH_LINE" '\"type\":\"both\"'
 
-# Feature: F007
-# --- Test 26: forget_fact retracts existing fact, query confirms absence ---
+# --- forget_fact retracts existing fact, query confirms absence ---
 echo "Test: forget_fact retracts asserted fact"
 FORGET_EXISTING_INPUT="{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"role(jean, manager)\"}}}
 {\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{\"name\":\"forget_fact\",\"arguments\":{\"fact\":\"role(jean, manager)\"}}}
@@ -324,7 +323,7 @@ assert_contains "forget_fact returns success" "$FORGET_LINE" '"isError":false'
 assert_contains "forget_fact confirms retracted fact" "$FORGET_LINE" 'role(jean, manager)'
 assert_contains "query after forget_fact returns empty" "$QUERY_AFTER_LINE" '[]'
 
-# --- Test 27: forget_fact returns error for non-existent fact ---
+# --- forget_fact returns error for non-existent fact ---
 echo "Test: forget_fact with non-existent fact returns error"
 FORGET_MISSING_INPUT="{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"tools/call\",\"params\":{\"name\":\"forget_fact\",\"arguments\":{\"fact\":\"role(nobody, ghost)\"}}}
 "
@@ -333,7 +332,7 @@ FORGET_MISSING_LINE=$(echo "$RESPONSE" | grep '"id":45')
 
 assert_contains "forget_fact non-existent returns isError true" "$FORGET_MISSING_LINE" '"isError":true'
 
-# --- Test 28: forget_fact returns error for empty fact ---
+# --- forget_fact returns error for empty fact ---
 echo "Test: forget_fact with empty fact returns error"
 FORGET_EMPTY_INPUT="{\"jsonrpc\":\"2.0\",\"id\":46,\"method\":\"tools/call\",\"params\":{\"name\":\"forget_fact\",\"arguments\":{\"fact\":\"\"}}}
 "
@@ -342,7 +341,7 @@ FORGET_EMPTY_LINE=$(echo "$RESPONSE" | grep '"id":46')
 
 assert_contains "forget_fact empty fact returns isError true" "$FORGET_EMPTY_LINE" '"isError":true'
 
-# --- Test 29: forget_fact with missing arguments returns error ---
+# --- forget_fact with missing arguments returns error ---
 echo "Test: forget_fact missing argument error"
 FORGET_NULL_INPUT="{\"jsonrpc\":\"2.0\",\"id\":47,\"method\":\"tools/call\",\"params\":{\"name\":\"forget_fact\",\"arguments\":{}}}
 "
@@ -351,7 +350,7 @@ FORGET_NULL_LINE=$(echo "$RESPONSE" | grep '"id":47')
 
 assert_contains "forget_fact missing args returns isError true" "$FORGET_NULL_LINE" '"isError":true'
 
-# --- Test 30: clear_context removes all matching facts, query confirms ---
+# --- clear_context removes all matching facts, query confirms ---
 echo "Test: clear_context removes all matching facts"
 CLEAR_MULTI_INPUT="{\"jsonrpc\":\"2.0\",\"id\":48,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"project(beta, active)\"}}}
 {\"jsonrpc\":\"2.0\",\"id\":49,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"project(beta, owner(alice))\"}}}
@@ -370,7 +369,7 @@ assert_contains "clear_context confirms pattern" "$CLEAR_LINE" 'project(beta, _)
 assert_contains "query after clear_context beta returns empty" "$QUERY_BETA_LINE" '[]'
 assert_contains "clear_context preserves non-matching facts" "$QUERY_ALPHA_LINE" 'alpha'
 
-# --- Test 31: clear_context is idempotent when no facts match ---
+# --- clear_context is idempotent when no facts match ---
 echo "Test: clear_context with no matching facts returns success"
 CLEAR_EMPTY_INPUT="{\"jsonrpc\":\"2.0\",\"id\":54,\"method\":\"tools/call\",\"params\":{\"name\":\"clear_context\",\"arguments\":{\"category\":\"nonexistent_category(_)\"}}}
 "
@@ -379,7 +378,7 @@ CLEAR_EMPTY_LINE=$(echo "$RESPONSE" | grep '"id":54')
 
 assert_contains "clear_context no-match returns success" "$CLEAR_EMPTY_LINE" '"isError":false'
 
-# --- Test 32: clear_context returns error for empty category ---
+# --- clear_context returns error for empty category ---
 echo "Test: clear_context with empty category returns error"
 CLEAR_EMPTY_CAT_INPUT="{\"jsonrpc\":\"2.0\",\"id\":55,\"method\":\"tools/call\",\"params\":{\"name\":\"clear_context\",\"arguments\":{\"category\":\"\"}}}
 "
@@ -388,7 +387,7 @@ CLEAR_EMPTY_CAT_LINE=$(echo "$RESPONSE" | grep '"id":55')
 
 assert_contains "clear_context empty category returns isError true" "$CLEAR_EMPTY_CAT_LINE" '"isError":true'
 
-# --- Test 33: clear_context with missing arguments returns error ---
+# --- clear_context with missing arguments returns error ---
 echo "Test: clear_context missing argument error"
 CLEAR_NULL_INPUT="{\"jsonrpc\":\"2.0\",\"id\":56,\"method\":\"tools/call\",\"params\":{\"name\":\"clear_context\",\"arguments\":{}}}
 "
@@ -397,7 +396,7 @@ CLEAR_NULL_LINE=$(echo "$RESPONSE" | grep '"id":56')
 
 assert_contains "clear_context missing args returns isError true" "$CLEAR_NULL_LINE" '"isError":true'
 
-# --- Test 34: forget_fact retracts only first duplicate (US3) ---
+# --- forget_fact retracts only first duplicate (US3) ---
 echo "Test: forget_fact retracts only first duplicate"
 FORGET_DUPE_INPUT="{\"jsonrpc\":\"2.0\",\"id\":57,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"likes(alice, bob)\"}}}
 {\"jsonrpc\":\"2.0\",\"id\":58,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"likes(alice, bob)\"}}}
@@ -417,7 +416,7 @@ assert_contains "one duplicate remains after first retraction" "$QUERY_ONE_LEFT_
 assert_contains "second forget_fact on duplicate returns success" "$FORGET_SECOND_LINE" '"isError":false'
 assert_contains "zero duplicates remain after second retraction" "$QUERY_ZERO_LEFT_LINE" '[]'
 
-# --- Test 35: update_fact replaces existing fact atomically ---
+# --- update_fact replaces existing fact atomically ---
 echo "Test: update_fact replaces existing fact"
 UPDATE_SUCCESS_INPUT="{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"tools/call\",\"params\":{\"name\":\"remember_fact\",\"arguments\":{\"fact\":\"config(timeout, 30)\"}}}
 {\"jsonrpc\":\"2.0\",\"id\":64,\"method\":\"tools/call\",\"params\":{\"name\":\"update_fact\",\"arguments\":{\"old_fact\":\"config(timeout, 30)\",\"new_fact\":\"config(timeout, 60)\"}}}
@@ -433,7 +432,7 @@ assert_contains "update_fact returns success" "$UPDATE_LINE" '"isError":false'
 assert_contains "new fact is queryable after update" "$QUERY_NEW_LINE" '[{}]'
 assert_contains "old fact is gone after update" "$QUERY_OLD_LINE" '[]'
 
-# --- Test 36: update_fact returns error when old fact does not exist ---
+# --- update_fact returns error when old fact does not exist ---
 echo "Test: update_fact not-found returns error"
 UPDATE_NOTFOUND_INPUT="{\"jsonrpc\":\"2.0\",\"id\":67,\"method\":\"tools/call\",\"params\":{\"name\":\"update_fact\",\"arguments\":{\"old_fact\":\"nonexistent(ghost, fact)\",\"new_fact\":\"nonexistent(ghost, replaced)\"}}}
 "
@@ -442,7 +441,7 @@ UPDATE_NOTFOUND_LINE=$(echo "$RESPONSE" | grep '"id":67')
 
 assert_contains "update_fact not-found returns isError true" "$UPDATE_NOTFOUND_LINE" '"isError":true'
 
-# --- Test 37: upsert_fact inserts when no prior fact exists ---
+# --- upsert_fact inserts when no prior fact exists ---
 echo "Test: upsert_fact inserts new fact"
 UPSERT_INSERT_INPUT="{\"jsonrpc\":\"2.0\",\"id\":68,\"method\":\"tools/call\",\"params\":{\"name\":\"upsert_fact\",\"arguments\":{\"fact\":\"service(api, healthy)\"}}}
 {\"jsonrpc\":\"2.0\",\"id\":69,\"method\":\"tools/call\",\"params\":{\"name\":\"query_logic\",\"arguments\":{\"goal\":\"service(api, healthy)\"}}}
@@ -667,7 +666,6 @@ run_dual_transport_scenario \
     "_assert_replay_empty" \
     "$RETRACT_REPLAY_READ_MCP"
 
-# Feature: F010
 # --- Test 51: save_snapshot persists current knowledge base to disk (US3) ---
 echo "Test: save_snapshot creates a named snapshot file"
 PERSIST_DIR_51=$(mktemp -d)
@@ -789,7 +787,7 @@ assert_contains "pre-snapshot fact 2 survives restart" "$REPLAY_PRE2" '[{}]'
 assert_contains "post-snapshot WAL fact survives restart" "$REPLAY_POST" '[{}]'
 rm -rf "$PERSIST_DIR_57"
 
-# --- Test 58: get_persistence_status on fresh server reports zero state (US5) ---
+# ---  get_persistence_status on fresh server reports zero state (US5) ---
 echo "Test: get_persistence_status reports zero state on fresh server"
 PERSIST_DIR_58=$(mktemp -d)
 FRESH_STATUS_INPUT="{\"jsonrpc\":\"2.0\",\"id\":131,\"method\":\"tools/call\",\"params\":{\"name\":\"get_persistence_status\",\"arguments\":{}}}
@@ -812,7 +810,7 @@ echo "Test: Unknown flag '--unknown-flag' exits 1"
 capture_cli_stderr --unknown-flag
 assert_exit_code "zpm --unknown-flag exits 1" "$CLI_EXIT" 1
 
-# --- F011-T006: CLI entrypoint functional tests ---
+# --- CLI entrypoint functional tests ---
 
 # US1: each explicit help flag displays help and exits 0.
 # Note: bare `zpm` (no args) was previously expected to exit 0 with help; under
@@ -834,14 +832,6 @@ SERVE_RESPONSE=$(cd "$SERVE_TMPDIR" && mcp_frames "$DISCOVER_REQ" | timeout "$TI
 rm -rf "$SERVE_TMPDIR"
 assert_contains "zpm serve returns correct server name" "$SERVE_RESPONSE" '"name":"zpm"'
 assert_contains "zpm serve returns correct protocol version" "$SERVE_RESPONSE" '"supportedVersions":["2026-07-28"]'
-
-# US3: `zpm version` subcommand prints version string and exits 0.
-# Note: the old `--version` / `-v` global flags were dropped by the zig-cli
-# refactor; the version subcommand is now the canonical surface.
-echo "Test: zpm version prints version string (US3)"
-capture_cli version
-assert_exit_code "zpm version exits 0" "$CLI_EXIT" 0
-assert_contains "zpm version output contains version" "$CLI_OUTPUT" "$ZPM_VERSION"
 
 # --- Test: zpm init creates .zpm/ directory structure (T009/US1) ---
 echo "Test: zpm init creates .zpm/ directory structure (US1)"
@@ -1939,7 +1929,6 @@ run_dual_transport_scenario \
     "_assert_memory_lifecycle" \
     "$DUAL_MEM_READ" || true
 
-# Feature: F022
 # --- MCP/CLI coherence: mount via MCP, list via CLI in a separate process ---
 
 echo "Test: mount_memory via MCP visible to subsequent CLI invocation (F022/US4)"
@@ -2451,7 +2440,6 @@ rename_stop_interactive_if_present overlap_second
 rm -rf "$RENAME_OVERLAP_DIR"
 trap - EXIT
 
-# Feature: B001
 # --- test_clear_context_memory_segment_regression ---
 
 echo "Test: clear_context --memory retracts only from segment (B001)"
@@ -2505,7 +2493,6 @@ assert_contains "B001 asymmetry: default foo(X) returns b after segment clear" "
 assert_contains "B001 asymmetry: pr_test foo(X) returns empty after segment clear" "$ASYM_QUERY_SEG_LINE" '[]'
 rm -rf "$PERSIST_DIR_B001_ASYM"
 
-# Feature: B003
 # --- Test: named-memory separator-bearing facts survive snapshot restart and remain mutable ---
 echo "Test: named-memory separator-bearing facts survive snapshot restart and remain mutable"
 SEPARATOR_RESTART_DIR=$(mktemp -d)
