@@ -19,6 +19,8 @@ assert_scenario_discovered "$0" "predicate rename reports read-only target throu
 assert_scenario_discovered "$0" "predicate rename warns when propagation is disabled through MCP"
 assert_scenario_discovered "$0" "predicate rename rejects invalid arguments through MCP without mutation"
 assert_scenario_discovered "$0" "overlapping predicate renames refresh stale processes and serialize"
+assert_scenario_discovered "$0" "initialization diagnostic selects the correct setup path"
+assert_scenario_discovered "$0" "initialization diagnostic rejects an invalid project root"
 assert_true "scenario discovery selects at least one required scenario" test "$DISCOVERED_SCENARIO_COUNT" -gt 0
 
 # --- Server discovery returns correct server info ---
@@ -48,9 +50,15 @@ TOOLS_LINE=$(echo "$RESPONSE" | grep '"id":2')
 
 assert_contains "echo tool has description" "$TOOLS_LINE" '"description":"Echo back the input message"'
 assert_contains "echo tool has inputSchema" "$TOOLS_LINE" '"inputSchema":'
-for TOOL_NAME in echo remember_fact define_rule query_logic trace_dependency verify_consistency explain_why get_knowledge_schema forget_fact clear_context update_fact upsert_fact assume_fact retract_assumption get_belief_status get_justification list_assumptions retract_assumptions save_snapshot restore_snapshot list_snapshots get_persistence_status get_kb_overview find_predicate_references rename_predicate; do
+for TOOL_NAME in echo remember_fact define_rule query_logic trace_dependency verify_consistency explain_why get_knowledge_schema forget_fact clear_context update_fact upsert_fact assume_fact retract_assumption get_belief_status get_justification list_assumptions retract_assumptions save_snapshot restore_snapshot list_snapshots get_persistence_status get_kb_overview find_predicate_references rename_predicate check_kb_initialized; do
     assert_contains "tools/list includes $TOOL_NAME" "$TOOLS_LINE" "\"name\":\"$TOOL_NAME\""
 done
+
+INITIALIZATION_SCHEMA=$(jq -c '.result.tools[] | select(.name == "check_kb_initialized") | .inputSchema' <<<"$TOOLS_LINE")
+assert_equals "tools/list check_kb_initialized: project_root type is string" "string" \
+    "$(jq -r '.properties.project_root.type' <<<"$INITIALIZATION_SCHEMA")"
+assert_equals "tools/list check_kb_initialized: project_root is optional" "false" \
+    "$(jq -r 'any((.required // [])[]; . == "project_root")' <<<"$INITIALIZATION_SCHEMA")"
 
 echo "Test: Tool discovery exposes the optional memory contract for every affected memory-aware tool"
 MEMORY_AWARE_TOOLS=(
@@ -2649,6 +2657,280 @@ assert_contains "get_knowledge_schema named-memory selection: exposes segment-on
 echo "Test: MCP explicit unmounted memory reports a tool error"
 assert_equals "query_logic unmounted-memory scenario: response is an error" "true" "$(jq -r '.result.isError' <<<"$UNMOUNTED_LINE")"
 assert_equals "query_logic unmounted-memory scenario: reports exact memory error" "Memory not mounted: unmounted_contract" "$(jq -r '.result.content[0].text' <<<"$UNMOUNTED_LINE")"
+
+DIAGNOSTIC_TMPDIR=$(mktemp -d)
+DIAGNOSTIC_ACTIVE_HANDLES=()
+cleanup_initialization_diagnostic() {
+    local handle
+    for handle in "${DIAGNOSTIC_ACTIVE_HANDLES[@]}"; do
+        stop_interactive_mcp_server "$handle"
+    done
+    rm -rf -- "$DIAGNOSTIC_TMPDIR"
+}
+trap cleanup_initialization_diagnostic EXIT
+
+assert_diagnostic_discovery() {
+    local handle="$1" id="$2" discovery
+    discovery=$(send_interactive_mcp_request "$handle" \
+        "$(jq -cn --argjson id "$id" '{jsonrpc:"2.0",id:$id,method:"server/discover",params:{}}')" "$id")
+    assert_equals "$handle advertises the supported protocol" '["2026-07-28"]' \
+        "$(jq -c '.result.supportedVersions' <<<"$discovery")"
+}
+
+# Validate the tool envelope before decoding its single text block.
+diagnostic_payload() {
+    local response="$1" id="$2" is_error="${3:-false}"
+    jq -cer --argjson id "$id" --argjson is_error "$is_error" '
+        if .id == $id and .result.isError == $is_error and
+           (.result.content | type == "array" and length == 1) and
+           .result.content[0].type == "text" then
+            .result.content[0].text | if $is_error then . else fromjson end
+        else error("unexpected tool response for request \($id)") end
+    ' <<<"$response"
+}
+
+echo "Test: initialization diagnostic selects the correct setup path"
+DIAGNOSTIC_SERVER_ROOT="$DIAGNOSTIC_TMPDIR/server-root"
+DIAGNOSTIC_TARGET_ROOT="$DIAGNOSTIC_TMPDIR/selected-root"
+mkdir -p \
+    "$DIAGNOSTIC_SERVER_ROOT" \
+    "$DIAGNOSTIC_TARGET_ROOT/docs/ADR" \
+    "$DIAGNOSTIC_TARGET_ROOT/.github/workflows" \
+    "$DIAGNOSTIC_TARGET_ROOT/services"
+printf '%s\n' 'cwd_only_contents_canary' > "$DIAGNOSTIC_SERVER_ROOT/README.cwd-only"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/docs/ADR/0002-second.md"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/docs/ADR/0001-first.md"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/README.project"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/README.notes"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/build.zig"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/build.zig.zon"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/package.json"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/Cargo.toml"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/composer.json"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/go.mod"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/pyproject.toml"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/.github/workflows/release.yml"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/.github/workflows/ci.yaml"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/.gitlab-ci.yml"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/AGENTS.md"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/CLAUDE.md"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/GEMINI.md"
+printf '%s\n' 'recognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/services/AGENTS.md"
+printf '%s\n' 'credential_canary' > "$DIAGNOSTIC_TARGET_ROOT/.env"
+printf '%s\n' 'unrecognized_file_contents_canary' > "$DIAGNOSTIC_TARGET_ROOT/notes.bin"
+
+start_interactive_mcp_server diagnostic_success "$DIAGNOSTIC_SERVER_ROOT"
+DIAGNOSTIC_ACTIVE_HANDLES+=(diagnostic_success)
+DIAGNOSTIC_SUCCESS_HELPER_DIR="${INTERACTIVE_MCP_DIR[diagnostic_success]}"
+assert_diagnostic_discovery diagnostic_success 4701
+
+DIAGNOSTIC_DEFAULT_RESPONSE=$(send_interactive_mcp_request diagnostic_success \
+    '{"jsonrpc":"2.0","id":4710,"method":"tools/call","params":{"name":"check_kb_initialized"}}' 4710)
+DIAGNOSTIC_DEFAULT=$(diagnostic_payload "$DIAGNOSTIC_DEFAULT_RESPONSE" 4710)
+assert_equals "default-root diagnostic returns the complete top-level contract" \
+    '["detected_artifacts","kb_state","recommendation"]' \
+    "$(jq -c 'keys' <<<"$DIAGNOSTIC_DEFAULT")"
+assert_equals "default-root diagnostic returns the complete KB state contract" \
+    '["assumptions_count","empty","facts_count","last_snapshot","last_snapshot_at","predicates_count"]' \
+    "$(jq -c '.kb_state | keys' <<<"$DIAGNOSTIC_DEFAULT")"
+assert_equals "default-root diagnostic returns every artifact category" \
+    '["adrs","agent_instructions","ci","manifests","readme"]' \
+    "$(jq -c '.detected_artifacts | keys' <<<"$DIAGNOSTIC_DEFAULT")"
+assert_equals "default-root diagnostic scans the server working directory" \
+    '["README.cwd-only"]' "$(jq -c '.detected_artifacts.readme' <<<"$DIAGNOSTIC_DEFAULT")"
+assert_equals "default-root diagnostic recommends initialization for its artifact" \
+    "brownfield_init_recommended" "$(jq -r '.recommendation' <<<"$DIAGNOSTIC_DEFAULT")"
+
+DIAGNOSTIC_BROWNFIELD_REQUEST=$(jq -cn --arg root "$DIAGNOSTIC_TARGET_ROOT" \
+    '{jsonrpc:"2.0",id:4702,method:"tools/call",params:{name:"check_kb_initialized",arguments:{project_root:$root}}}')
+DIAGNOSTIC_BROWNFIELD_RESPONSE=$(send_interactive_mcp_request diagnostic_success \
+    "$DIAGNOSTIC_BROWNFIELD_REQUEST" 4702)
+DIAGNOSTIC_BROWNFIELD=$(diagnostic_payload "$DIAGNOSTIC_BROWNFIELD_RESPONSE" 4702)
+assert_equals "brownfield diagnostic selects initialization" "brownfield_init_recommended" \
+    "$(jq -r '.recommendation' <<<"$DIAGNOSTIC_BROWNFIELD")"
+assert_equals "brownfield diagnostic reports an empty KB" \
+    '[true,0,0,0,null,null]' \
+    "$(jq -c '.kb_state | [.empty,.predicates_count,.facts_count,.assumptions_count,.last_snapshot,.last_snapshot_at]' <<<"$DIAGNOSTIC_BROWNFIELD")"
+assert_equals "brownfield diagnostic categorizes sorted ADR paths" \
+    '["docs/ADR/0001-first.md","docs/ADR/0002-second.md"]' \
+    "$(jq -c '.detected_artifacts.adrs' <<<"$DIAGNOSTIC_BROWNFIELD")"
+assert_equals "brownfield diagnostic categorizes all agent instruction names" \
+    '["AGENTS.md","CLAUDE.md","GEMINI.md","services/AGENTS.md"]' \
+    "$(jq -c '.detected_artifacts.agent_instructions' <<<"$DIAGNOSTIC_BROWNFIELD")"
+assert_equals "brownfield diagnostic categorizes sorted readmes" '["README.notes","README.project"]' \
+    "$(jq -c '.detected_artifacts.readme' <<<"$DIAGNOSTIC_BROWNFIELD")"
+assert_equals "brownfield diagnostic categorizes every supported manifest" \
+    '["Cargo.toml","build.zig","build.zig.zon","composer.json","go.mod","package.json","pyproject.toml"]' \
+    "$(jq -c '.detected_artifacts.manifests' <<<"$DIAGNOSTIC_BROWNFIELD")"
+assert_equals "brownfield diagnostic categorizes GitHub and GitLab CI paths" \
+    '[".github/workflows/ci.yaml",".github/workflows/release.yml",".gitlab-ci.yml"]' \
+    "$(jq -c '.detected_artifacts.ci' <<<"$DIAGNOSTIC_BROWNFIELD")"
+assert_not_contains "brownfield diagnostic scans the selected root instead of CWD" \
+    "$DIAGNOSTIC_BROWNFIELD" 'README.cwd-only'
+assert_not_contains "brownfield diagnostic returns only root-relative paths" \
+    "$DIAGNOSTIC_BROWNFIELD" "$DIAGNOSTIC_TARGET_ROOT"
+
+DIAGNOSTIC_REMEMBER=$(send_interactive_mcp_request diagnostic_success \
+    '{"jsonrpc":"2.0","id":4703,"method":"tools/call","params":{"name":"remember_fact","arguments":{"fact":"stable_fact(alpha)"}}}' 4703)
+DIAGNOSTIC_ASSUME=$(send_interactive_mcp_request diagnostic_success \
+    '{"jsonrpc":"2.0","id":4704,"method":"tools/call","params":{"name":"assume_fact","arguments":{"fact":"assumption_secret(beta)","assumption":"stable_assumption_canary"}}}' 4704)
+DIAGNOSTIC_SNAPSHOT=$(send_interactive_mcp_request diagnostic_success \
+    '{"jsonrpc":"2.0","id":4705,"method":"tools/call","params":{"name":"save_snapshot","arguments":{"name":"stable_fixture"}}}' 4705)
+assert_equals "populated diagnostic prerequisite fact write succeeds" "false" \
+    "$(jq -r '.result.isError' <<<"$DIAGNOSTIC_REMEMBER")"
+assert_equals "populated diagnostic prerequisite assumption write succeeds" "false" \
+    "$(jq -r '.result.isError' <<<"$DIAGNOSTIC_ASSUME")"
+assert_equals "populated diagnostic prerequisite snapshot succeeds" "false" \
+    "$(jq -r '.result.isError' <<<"$DIAGNOSTIC_SNAPSHOT")"
+
+DIAGNOSTIC_QUERY_BEFORE=$(send_interactive_mcp_request diagnostic_success \
+    '{"jsonrpc":"2.0","id":4706,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"stable_fact(X)"}}}' 4706)
+DIAGNOSTIC_POPULATED_REQUEST=$(jq -cn --arg root "$DIAGNOSTIC_TARGET_ROOT" \
+    '{jsonrpc:"2.0",id:4707,method:"tools/call",params:{name:"check_kb_initialized",arguments:{project_root:$root}}}')
+DIAGNOSTIC_POPULATED_RESPONSE=$(send_interactive_mcp_request diagnostic_success \
+    "$DIAGNOSTIC_POPULATED_REQUEST" 4707)
+DIAGNOSTIC_QUERY_AFTER=$(send_interactive_mcp_request diagnostic_success \
+    '{"jsonrpc":"2.0","id":4708,"method":"tools/call","params":{"name":"query_logic","arguments":{"goal":"stable_fact(X)"}}}' 4708)
+DIAGNOSTIC_REPEAT_REQUEST=$(jq -cn --arg root "$DIAGNOSTIC_TARGET_ROOT" \
+    '{jsonrpc:"2.0",id:4709,method:"tools/call",params:{name:"check_kb_initialized",arguments:{project_root:$root}}}')
+DIAGNOSTIC_REPEAT_RESPONSE=$(send_interactive_mcp_request diagnostic_success \
+    "$DIAGNOSTIC_REPEAT_REQUEST" 4709)
+DIAGNOSTIC_POPULATED=$(diagnostic_payload "$DIAGNOSTIC_POPULATED_RESPONSE" 4707)
+DIAGNOSTIC_REPEAT=$(diagnostic_payload "$DIAGNOSTIC_REPEAT_RESPONSE" 4709)
+assert_equals "populated diagnostic selects no action" "kb_populated_no_action" \
+    "$(jq -r '.recommendation' <<<"$DIAGNOSTIC_POPULATED")"
+assert_equals "populated diagnostic reports boolean and integer KB fields" \
+    '["boolean","number","number","number"]' \
+    "$(jq -c '.kb_state | [(.empty|type),(.predicates_count|type),(.facts_count|type),(.assumptions_count|type)]' <<<"$DIAGNOSTIC_POPULATED")"
+assert_equals "populated diagnostic reports nonempty persisted state" '[false,true,true,1]' \
+    "$(jq -c '.kb_state | [.empty,(.predicates_count > 0),(.facts_count > 0),.assumptions_count]' <<<"$DIAGNOSTIC_POPULATED")"
+assert_equals "populated diagnostic reports the logical snapshot name" "stable_fixture" \
+    "$(jq -r '.kb_state.last_snapshot' <<<"$DIAGNOSTIC_POPULATED")"
+assert_equals "populated diagnostic reports a nullable-string timestamp as a string" "string" \
+    "$(jq -r '.kb_state.last_snapshot_at | type' <<<"$DIAGNOSTIC_POPULATED")"
+DIAGNOSTIC_QUERY_BEFORE_BINDINGS=$(diagnostic_payload "$DIAGNOSTIC_QUERY_BEFORE" 4706)
+DIAGNOSTIC_QUERY_AFTER_BINDINGS=$(diagnostic_payload "$DIAGNOSTIC_QUERY_AFTER" 4708)
+assert_equals "query before diagnostic returns the expected binding" '[{"X":"alpha"}]' \
+    "$DIAGNOSTIC_QUERY_BEFORE_BINDINGS"
+assert_equals "query after diagnostic returns the expected binding" '[{"X":"alpha"}]' \
+    "$DIAGNOSTIC_QUERY_AFTER_BINDINGS"
+assert_equals "diagnostic preserves query bindings" \
+    "$DIAGNOSTIC_QUERY_BEFORE_BINDINGS" "$DIAGNOSTIC_QUERY_AFTER_BINDINGS"
+assert_equals "diagnostic returns identical values for identical state" \
+    "$DIAGNOSTIC_POPULATED" "$DIAGNOSTIC_REPEAT"
+
+DIAGNOSTIC_SUCCESS_STDERR=$(cat "$DIAGNOSTIC_SUCCESS_HELPER_DIR/server.stderr")
+stop_interactive_mcp_server diagnostic_success
+
+DIAGNOSTIC_GREEN_SERVER_ROOT="$DIAGNOSTIC_TMPDIR/green-server-root"
+DIAGNOSTIC_GREEN_TARGET_ROOT="$DIAGNOSTIC_TMPDIR/green-selected-root"
+mkdir -p "$DIAGNOSTIC_GREEN_SERVER_ROOT" "$DIAGNOSTIC_GREEN_TARGET_ROOT"
+start_interactive_mcp_server diagnostic_green "$DIAGNOSTIC_GREEN_SERVER_ROOT"
+DIAGNOSTIC_ACTIVE_HANDLES+=(diagnostic_green)
+DIAGNOSTIC_GREEN_HELPER_DIR="${INTERACTIVE_MCP_DIR[diagnostic_green]}"
+assert_diagnostic_discovery diagnostic_green 4711
+DIAGNOSTIC_GREEN_REQUEST=$(jq -cn --arg root "$DIAGNOSTIC_GREEN_TARGET_ROOT" \
+    '{jsonrpc:"2.0",id:4712,method:"tools/call",params:{name:"check_kb_initialized",arguments:{project_root:$root}}}')
+DIAGNOSTIC_GREEN_RESPONSE=$(send_interactive_mcp_request diagnostic_green \
+    "$DIAGNOSTIC_GREEN_REQUEST" 4712)
+DIAGNOSTIC_GREEN=$(diagnostic_payload "$DIAGNOSTIC_GREEN_RESPONSE" 4712)
+assert_equals "greenfield diagnostic reports empty nullable KB state" '[true,0,0,0,null,null]' \
+    "$(jq -c '.kb_state | [.empty,.predicates_count,.facts_count,.assumptions_count,.last_snapshot,.last_snapshot_at]' <<<"$DIAGNOSTIC_GREEN")"
+assert_equals "greenfield diagnostic reports no artifacts" \
+    '{"adrs":[],"agent_instructions":[],"readme":[],"manifests":[],"ci":[]}' \
+    "$(jq -c '.detected_artifacts' <<<"$DIAGNOSTIC_GREEN")"
+assert_equals "greenfield diagnostic selects readiness" "greenfield_ready" \
+    "$(jq -r '.recommendation' <<<"$DIAGNOSTIC_GREEN")"
+DIAGNOSTIC_SUCCESS_STDERR+=$(cat "$DIAGNOSTIC_GREEN_HELPER_DIR/server.stderr")
+stop_interactive_mcp_server diagnostic_green
+
+for FORBIDDEN_DIAGNOSTIC_VALUE in \
+    "$DIAGNOSTIC_SERVER_ROOT" \
+    "$DIAGNOSTIC_TARGET_ROOT" \
+    "$DIAGNOSTIC_GREEN_SERVER_ROOT" \
+    "$DIAGNOSTIC_GREEN_TARGET_ROOT" \
+    'recognized_file_contents_canary' \
+    'unrecognized_file_contents_canary' \
+    'stable_fact(alpha)' \
+    'stable_fact' \
+    'stable_assumption_canary' \
+    'stable_fact(X)' \
+    'credential_canary'; do
+    assert_not_contains "successful diagnostic stderr keeps sensitive values private" \
+        "$DIAGNOSTIC_SUCCESS_STDERR" "$FORBIDDEN_DIAGNOSTIC_VALUE"
+done
+
+echo "Test: initialization diagnostic rejects an invalid project root"
+DIAGNOSTIC_INVALID_SERVER_ROOT="$DIAGNOSTIC_TMPDIR/invalid-server-root"
+DIAGNOSTIC_NON_DIRECTORY="$DIAGNOSTIC_TMPDIR/not-a-directory"
+DIAGNOSTIC_NONEXISTENT="$DIAGNOSTIC_TMPDIR/missing-root"
+mkdir -p "$DIAGNOSTIC_INVALID_SERVER_ROOT/.zpm/data" "$DIAGNOSTIC_INVALID_SERVER_ROOT/.zpm/kb/default"
+printf '%s\n' ':- module(default, []).' 'invalid_kb_secret(private_marker).' \
+    > "$DIAGNOSTIC_INVALID_SERVER_ROOT/.zpm/kb/default/knowledge.pl"
+printf '%s\n' 'invalid_file_secret credential_secret snapshot_contents_secret' \
+    > "$DIAGNOSTIC_NON_DIRECTORY"
+start_interactive_mcp_server diagnostic_invalid "$DIAGNOSTIC_INVALID_SERVER_ROOT"
+DIAGNOSTIC_ACTIVE_HANDLES+=(diagnostic_invalid)
+DIAGNOSTIC_INVALID_HELPER_DIR="${INTERACTIVE_MCP_DIR[diagnostic_invalid]}"
+assert_diagnostic_discovery diagnostic_invalid 4721
+
+DIAGNOSTIC_MALFORMED_RESPONSE=$(send_interactive_mcp_request diagnostic_invalid \
+    '{"jsonrpc":"2.0","id":4722,"method":"tools/call","params":{"name":"check_kb_initialized","arguments":47}}' 4722)
+DIAGNOSTIC_MISSING_REQUEST=$(jq -cn --arg root "$DIAGNOSTIC_NONEXISTENT" \
+    '{jsonrpc:"2.0",id:4723,method:"tools/call",params:{name:"check_kb_initialized",arguments:{project_root:$root}}}')
+DIAGNOSTIC_MISSING_RESPONSE=$(send_interactive_mcp_request diagnostic_invalid \
+    "$DIAGNOSTIC_MISSING_REQUEST" 4723)
+DIAGNOSTIC_FILE_REQUEST=$(jq -cn --arg root "$DIAGNOSTIC_NON_DIRECTORY" \
+    '{jsonrpc:"2.0",id:4724,method:"tools/call",params:{name:"check_kb_initialized",arguments:{project_root:$root}}}')
+DIAGNOSTIC_FILE_RESPONSE=$(send_interactive_mcp_request diagnostic_invalid \
+    "$DIAGNOSTIC_FILE_REQUEST" 4724)
+
+DIAGNOSTIC_INVALID_RESPONSES=(
+    "$DIAGNOSTIC_MALFORMED_RESPONSE"
+    "$DIAGNOSTIC_MISSING_RESPONSE"
+    "$DIAGNOSTIC_FILE_RESPONSE"
+)
+DIAGNOSTIC_INVALID_IDS=(4722 4723 4724)
+for DIAGNOSTIC_INDEX in "${!DIAGNOSTIC_INVALID_RESPONSES[@]}"; do
+    DIAGNOSTIC_INVALID_RESPONSE="${DIAGNOSTIC_INVALID_RESPONSES[$DIAGNOSTIC_INDEX]}"
+    DIAGNOSTIC_INVALID_ID="${DIAGNOSTIC_INVALID_IDS[$DIAGNOSTIC_INDEX]}"
+    DIAGNOSTIC_ERROR=$(diagnostic_payload "$DIAGNOSTIC_INVALID_RESPONSE" "$DIAGNOSTIC_INVALID_ID" true)
+    assert_equals "invalid-root response $DIAGNOSTIC_INVALID_ID is exactly InvalidArguments" \
+        "InvalidArguments" "$DIAGNOSTIC_ERROR"
+    assert_not_contains "invalid-root response $DIAGNOSTIC_INVALID_ID hides the fixture root" \
+        "$DIAGNOSTIC_INVALID_RESPONSE" "$DIAGNOSTIC_TMPDIR"
+    assert_not_contains "invalid-root response $DIAGNOSTIC_INVALID_ID hides file content" \
+        "$DIAGNOSTIC_INVALID_RESPONSE" 'invalid_file_secret'
+    assert_not_contains "invalid-root response $DIAGNOSTIC_INVALID_ID hides KB content" \
+        "$DIAGNOSTIC_INVALID_RESPONSE" 'invalid_kb_secret'
+done
+
+assert_true "invalid-root requests do not crash the server" kill -0 \
+    "${INTERACTIVE_MCP_PID[diagnostic_invalid]}"
+DIAGNOSTIC_INVALID_FOLLOWUP=$(send_interactive_mcp_request diagnostic_invalid \
+    '{"jsonrpc":"2.0","id":4725,"method":"tools/list","params":{}}' 4725)
+assert_equals "invalid-root process responds after all errors" "4725" \
+    "$(jq -r '.id' <<<"$DIAGNOSTIC_INVALID_FOLLOWUP")"
+DIAGNOSTIC_INVALID_STDERR=$(cat "$DIAGNOSTIC_INVALID_HELPER_DIR/server.stderr")
+stop_interactive_mcp_server diagnostic_invalid
+
+for FORBIDDEN_DIAGNOSTIC_VALUE in \
+    "$DIAGNOSTIC_INVALID_SERVER_ROOT" \
+    "$DIAGNOSTIC_NON_DIRECTORY" \
+    "$DIAGNOSTIC_NONEXISTENT" \
+    'invalid_file_secret' \
+    'invalid_kb_secret(private_marker)' \
+    'invalid_kb_secret' \
+    'stable_assumption_canary' \
+    'stable_fact(X)' \
+    'credential_secret' \
+    'snapshot_contents_secret'; do
+    assert_not_contains "invalid-root diagnostic stderr keeps sensitive values private" \
+        "$DIAGNOSTIC_INVALID_STDERR" "$FORBIDDEN_DIAGNOSTIC_VALUE"
+done
+
+cleanup_initialization_diagnostic
+trap - EXIT
 
 assert_true "functional MCP suite executes at least one assertion" test "$PASS" -gt 0
 test_summary

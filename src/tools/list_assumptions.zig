@@ -1,7 +1,23 @@
 const std = @import("std");
 const mcp = @import("mcp");
 const context = @import("context.zig");
+const engine_mod = @import("../prolog/engine.zig");
+const kb_state = @import("kb_state.zig");
 const MemoryRegistry = @import("../memory/registry.zig").MemoryRegistry;
+
+const AssumptionCollection = engine_mod.EngineError!kb_state.AssumptionMetadata;
+
+fn buildResponseFromCollection(
+    allocator: std.mem.Allocator,
+    collection: AssumptionCollection,
+) mcp.tools.ToolError!mcp.tools.ToolResult {
+    var metadata = collection catch |err| switch (err) {
+        error.OutOfMemory => return mcp.tools.ToolError.OutOfMemory,
+        else => return buildResponse(allocator, &.{}),
+    };
+    defer metadata.deinit(allocator);
+    return buildResponse(allocator, metadata.names);
+}
 
 pub fn tool(allocator: std.mem.Allocator) !mcp.tools.Tool {
     var schema = mcp.schema.InputSchemaBuilder.init(allocator);
@@ -26,51 +42,24 @@ pub fn tool(allocator: std.mem.Allocator) !mcp.tools.Tool {
 
 pub fn handler(_: ?*anyopaque, _: std.Io, allocator: std.mem.Allocator, args: ?std.json.Value) mcp.tools.ToolError!mcp.tools.ToolResult {
     const engine = context.getEngineForMemory(context.resolveMemoryName(args)) orelse return mcp.tools.ToolError.ExecutionFailed;
-
-    const query_str = "tms_justification(_, A)";
-
-    var qr = engine.query(query_str) catch {
-        return buildResponse(allocator, &.{});
-    };
-    defer qr.deinit();
-
-    var seen = std.StringHashMap(void).init(allocator);
-    defer seen.deinit();
-
-    var assumptions: std.ArrayList([]const u8) = .empty;
-    defer assumptions.deinit(allocator);
-
-    for (qr.solutions) |solution| {
-        const assumption_term = solution.bindings.get("A") orelse continue;
-        const assumption_str = switch (assumption_term) {
-            .atom => |s| s,
-            else => continue,
-        };
-        if (seen.contains(assumption_str)) continue;
-        seen.put(assumption_str, {}) catch continue;
-        assumptions.append(allocator, assumption_str) catch continue;
-    }
-
-    return buildResponse(allocator, assumptions.items);
+    return buildResponseFromCollection(
+        allocator,
+        kb_state.collectAssumptions(engine, allocator),
+    );
 }
 
 fn buildResponse(allocator: std.mem.Allocator, assumptions: []const []const u8) mcp.tools.ToolError!mcp.tools.ToolResult {
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(allocator);
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
 
-    buf.append(allocator, '[') catch return mcp.tools.ToolError.OutOfMemory;
-    for (assumptions, 0..) |a, i| {
-        if (i > 0) buf.append(allocator, ',') catch return mcp.tools.ToolError.OutOfMemory;
-        buf.append(allocator, '"') catch return mcp.tools.ToolError.OutOfMemory;
-        buf.appendSlice(allocator, a) catch return mcp.tools.ToolError.OutOfMemory;
-        buf.append(allocator, '"') catch return mcp.tools.ToolError.OutOfMemory;
-    }
-    buf.append(allocator, ']') catch return mcp.tools.ToolError.OutOfMemory;
+    std.json.Stringify.value(assumptions, .{}, &writer.writer) catch
+        return mcp.tools.ToolError.OutOfMemory;
 
-    return mcp.tools.textResult(allocator, buf.items) catch return mcp.tools.ToolError.OutOfMemory;
+    return mcp.tools.textResult(allocator, writer.written()) catch
+        return mcp.tools.ToolError.OutOfMemory;
 }
 
-const Engine = @import("../prolog/engine.zig").Engine;
+const Engine = engine_mod.Engine;
 
 test "list_assumptions tool exposes memory as an optional JSON-schema string with exact description" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -184,10 +173,29 @@ test "handler returns deduplicated assumption names" {
     const result = try handler(null, std.testing.io, allocator, null);
 
     try std.testing.expect(!result.is_error);
-    // a1 appears twice in tms_justification but must appear once in result
     const text = result.content[0].text.text;
     try std.testing.expect(std.mem.indexOf(u8, text, "a1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "a2") != null);
+}
+
+test "handler preserves quoted assumption names in its JSON array" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const engine = try Engine.init(.{}, std.testing.io);
+    defer engine.deinit();
+    context.setEngine(engine);
+    defer context.clearEngine();
+
+    try engine.assertFact("tms_justification(foo, 'a\"b').");
+    const result = try handler(null, std.testing.io, allocator, null);
+    try std.testing.expect(!result.is_error);
+    try std.testing.expectEqual(@as(usize, 1), result.content.len);
+    const names = try std.json.parseFromSlice([]const []const u8, allocator, result.content[0].text.text, .{});
+    defer names.deinit();
+    try std.testing.expectEqual(@as(usize, 1), names.value.len);
+    try std.testing.expectEqualStrings("a\"b", names.value[0]);
 }
 
 test "handler returns empty list when no assumptions are registered" {
@@ -203,6 +211,48 @@ test "handler returns empty list when no assumptions are registered" {
 
     try std.testing.expect(!result.is_error);
     try std.testing.expect(std.mem.indexOf(u8, result.content[0].text.text, "[]") != null);
+}
+
+test "handler returns empty list when assumption query fails" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const engine = try Engine.init(.{}, std.testing.io);
+    defer engine.deinit();
+    context.setEngine(engine);
+    defer context.clearEngine();
+
+    const saved_handle = engine.handle;
+    engine.handle = null;
+    defer engine.handle = saved_handle;
+
+    const result = try handler(null, std.testing.io, allocator, null);
+
+    try std.testing.expect(!result.is_error);
+    try std.testing.expectEqualStrings("[]", result.content[0].text.text);
+}
+
+test "handler returns OutOfMemory when shared assumption allocation fails" {
+    try std.testing.expectError(
+        mcp.tools.ToolError.OutOfMemory,
+        buildResponseFromCollection(
+            std.testing.allocator,
+            engine_mod.EngineError.OutOfMemory,
+        ),
+    );
+}
+
+test "handler returns OutOfMemory when response allocation fails" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = 0,
+    });
+
+    try std.testing.expectError(
+        mcp.tools.ToolError.OutOfMemory,
+        buildResponseFromCollection(failing.allocator(), .{ .names = &.{} }),
+    );
+    try std.testing.expect(failing.has_induced_failure);
 }
 
 test "handler returns ExecutionFailed when engine is unavailable" {
