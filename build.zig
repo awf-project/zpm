@@ -673,6 +673,38 @@ pub fn build(b: *std.Build) void {
     const run_get_kb_overview_unit_tests = b.addRunArtifact(get_kb_overview_unit_tests);
     test_step.dependOn(&run_get_kb_overview_unit_tests.step);
 
+    const kb_state_test_module = b.createModule(.{
+        .root_source_file = b.path("src/tools/kb_state.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    kb_state_test_module.addImport("../prolog/engine.zig", engine_test_module);
+    kb_state_test_module.addImport("../persistence/manager.zig", manager_test_module);
+    kb_state_test_module.addImport("tool_clause_utils", clause_utils_module);
+    const kb_state_unit_tests = b.addTest(.{
+        .root_module = kb_state_test_module,
+    });
+    linkFfi(kb_state_unit_tests, trealla);
+    const run_kb_state_unit_tests = b.addRunArtifact(kb_state_unit_tests);
+    test_step.dependOn(&run_kb_state_unit_tests.step);
+
+    const check_kb_initialized_test_module = b.createModule(.{
+        .root_source_file = b.path("src/tools/check_kb_initialized.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    check_kb_initialized_test_module.addImport("mcp", mcp_dep.module("mcp"));
+    check_kb_initialized_test_module.addImport("../prolog/engine.zig", engine_test_module);
+    check_kb_initialized_test_module.addImport("../persistence/manager.zig", manager_test_module);
+    check_kb_initialized_test_module.addImport("../memory/registry.zig", registry_test_module);
+    check_kb_initialized_test_module.addImport("tool_clause_utils", clause_utils_module);
+    const check_kb_initialized_unit_tests = b.addTest(.{
+        .root_module = check_kb_initialized_test_module,
+    });
+    linkFfi(check_kb_initialized_unit_tests, trealla);
+    const run_check_kb_initialized_unit_tests = b.addRunArtifact(check_kb_initialized_unit_tests);
+    test_step.dependOn(&run_check_kb_initialized_unit_tests.step);
+
     // find_predicate_references tool tests (F024)
     const find_predicate_references_test_module = b.createModule(.{
         .root_source_file = b.path("src/tools/find_predicate_references.zig"),

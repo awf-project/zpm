@@ -30,6 +30,7 @@ const list_memories = @import("../tools/list_memories.zig");
 const get_kb_overview = @import("../tools/get_kb_overview.zig");
 const find_predicate_references = @import("../tools/find_predicate_references.zig");
 const rename_predicate = @import("../tools/rename_predicate.zig");
+const check_kb_initialized = @import("../tools/check_kb_initialized.zig");
 
 pub const ParamKind = enum { string, integer };
 
@@ -60,7 +61,7 @@ fn buildListMemories(_: std.mem.Allocator) anyerror!mcp.tools.Tool {
     return list_memories.tool;
 }
 
-const tool_defs: [29]ToolDef = .{
+const tool_defs = [_]ToolDef{
     .{
         .cli_name = "echo",
         .mcp_name = "echo",
@@ -349,6 +350,15 @@ const tool_defs: [29]ToolDef = .{
             .{ .mcp_key = "propagate_cross_memory_refs", .help = "Propagate rename across memory boundaries (optional, defaults to false)", .required = false, .kind = .string },
         },
     },
+    .{
+        .cli_name = "check-kb-initialized",
+        .mcp_name = "check_kb_initialized",
+        .description = "Diagnose knowledge-base initialization for a project",
+        .build = &check_kb_initialized.tool,
+        .params = &.{
+            .{ .mcp_key = "project_root", .help = "Optional project root to inspect", .required = false },
+        },
+    },
 };
 
 /// Comptime-friendly view of the registry, used by app.zig to inline-instantiate
@@ -360,9 +370,36 @@ pub fn all() []const ToolDef {
     return &tool_defs;
 }
 
-test "all returns 29 tool definitions" {
+test "registry exposes every declared tool exactly once" {
     const tools = all();
-    try std.testing.expectEqual(@as(usize, 29), tools.len);
+    for (tools, 0..) |tool, index| {
+        for (tools[index + 1 ..]) |other| {
+            try std.testing.expect(!std.mem.eql(u8, tool.mcp_name, other.mcp_name));
+            try std.testing.expect(!std.mem.eql(u8, tool.cli_name, other.cli_name));
+        }
+    }
+}
+
+test "check-kb-initialized registry entry exposes the MCP and CLI contract" {
+    var matches: usize = 0;
+
+    for (all()) |def| {
+        if (!std.mem.eql(u8, def.mcp_name, "check_kb_initialized")) continue;
+
+        matches += 1;
+        try std.testing.expectEqualStrings("check-kb-initialized", def.cli_name);
+        try std.testing.expectEqual(@intFromPtr(&check_kb_initialized.tool), @intFromPtr(def.build));
+        try std.testing.expectEqual(@as(usize, 1), def.params.len);
+
+        const param = def.params[0];
+        try std.testing.expectEqualStrings("project_root", param.mcp_key);
+        try std.testing.expectEqual(ParamKind.string, param.kind);
+        try std.testing.expect(!param.required);
+        try std.testing.expect(!param.positional);
+        try std.testing.expectEqual(@as(?u8, null), param.short);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), matches);
 }
 
 test "echo build returns tool with mcp name echo" {

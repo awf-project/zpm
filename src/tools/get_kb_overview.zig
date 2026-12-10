@@ -4,9 +4,57 @@ const context = @import("context.zig");
 const engine_mod = @import("../prolog/engine.zig");
 const clause_utils = @import("tool_clause_utils");
 const manager_mod = @import("../persistence/manager.zig");
+const kb_state = @import("kb_state.zig");
 const MemoryRegistry = @import("../memory/registry.zig").MemoryRegistry;
 const PersistenceManager = manager_mod.PersistenceManager;
 const Engine = engine_mod.Engine;
+
+const AssumptionCollection = engine_mod.EngineError!kb_state.AssumptionMetadata;
+const SnapshotCollection = kb_state.SnapshotMetadataError!kb_state.SnapshotMetadata;
+
+fn buildAssumptionsJsonFromCollection(
+    allocator: std.mem.Allocator,
+    collection: AssumptionCollection,
+) ![]u8 {
+    var metadata = collection catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return allocator.dupe(u8, "{\"count\":0,\"names\":[]}"),
+    };
+    defer metadata.deinit(allocator);
+
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+
+    try writer.writer.writeAll("{\"count\":");
+    try std.json.Stringify.value(metadata.names.len, .{}, &writer.writer);
+    try writer.writer.writeAll(",\"names\":");
+    try std.json.Stringify.value(metadata.names, .{}, &writer.writer);
+    try writer.writer.writeByte('}');
+    return writer.toOwnedSlice();
+}
+
+fn buildSnapshotsJsonFromCollection(
+    allocator: std.mem.Allocator,
+    collection: SnapshotCollection,
+) ![]u8 {
+    var metadata = collection catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return allocator.dupe(u8, "{\"count\":0,\"latest\":null,\"latest_at\":null}"),
+    };
+    defer metadata.deinit(allocator);
+
+    var writer: std.Io.Writer.Allocating = .init(allocator);
+    defer writer.deinit();
+
+    try writer.writer.writeAll("{\"count\":");
+    try std.json.Stringify.value(metadata.count, .{}, &writer.writer);
+    try writer.writer.writeAll(",\"latest\":");
+    try std.json.Stringify.value(metadata.latest, .{}, &writer.writer);
+    try writer.writer.writeAll(",\"latest_at\":");
+    try std.json.Stringify.value(metadata.latest_at, .{}, &writer.writer);
+    try writer.writer.writeByte('}');
+    return writer.toOwnedSlice();
+}
 
 pub fn tool(allocator: std.mem.Allocator) !mcp.tools.Tool {
     var schema = mcp.schema.InputSchemaBuilder.init(allocator);
@@ -136,13 +184,26 @@ fn buildJson(
 
     try buf.appendSlice(allocator, "],\"assumptions\":");
 
-    const assump_json = try buildAssumptionsJson(allocator, engine);
+    const assump_json = try buildAssumptionsJsonFromCollection(
+        allocator,
+        kb_state.collectAssumptions(engine, allocator),
+    );
     defer allocator.free(assump_json);
     try buf.appendSlice(allocator, assump_json);
 
     try buf.appendSlice(allocator, ",\"snapshots\":");
 
-    const snap_json = try buildSnapshotsJson(io, allocator);
+    const snapshot_collection: SnapshotCollection = if (context.getPersistenceManagerAs(PersistenceManager)) |persistence|
+        kb_state.collectSnapshotMetadata(
+            io,
+            allocator,
+            persistence,
+            .mtime_only,
+            .null_on_error,
+        )
+    else
+        kb_state.SnapshotMetadataError.SnapshotEnumerationFailed;
+    const snap_json = try buildSnapshotsJsonFromCollection(allocator, snapshot_collection);
     defer allocator.free(snap_json);
     try buf.appendSlice(allocator, snap_json);
 
@@ -230,148 +291,6 @@ fn buildPredicateJson(
     try w.writeAll("]}");
 
     return aw.toOwnedSlice();
-}
-
-fn buildAssumptionsJson(allocator: std.mem.Allocator, engine: *Engine) ![]u8 {
-    // Deduplicated assumption names. Keys are owned by this map (duped from
-    // Trealla bindings). The map is freed first; names ArrayList is freed after.
-    var seen = std.StringHashMap(void).init(allocator);
-    defer {
-        var it = seen.keyIterator();
-        while (it.next()) |k| allocator.free(k.*);
-        seen.deinit();
-    }
-
-    var names: std.ArrayList([]u8) = .empty;
-    defer {
-        // NOTE: strings in `names` are the same pointers stored as keys in
-        // `seen`; freeing them via the iterator above is sufficient. We only
-        // deinit the backing array here, not the individual strings.
-        names.deinit(allocator);
-    }
-
-    // Query errors are intentionally swallowed: an empty assumptions list is
-    // the correct degraded response when tms_justification is inaccessible.
-    if (engine.query("tms_justification(_,Name)")) |*r| {
-        var result = r.*;
-        defer result.deinit();
-
-        for (result.solutions) |sol| {
-            const name_term = sol.bindings.get("Name") orelse continue;
-            const name = switch (name_term) {
-                .atom => |s| s,
-                else => continue,
-            };
-            // O(1) deduplication via hash map. The key lifetime is tied to
-            // the map: owned copy kept until seen.deinit().
-            const gop = try seen.getOrPut(name);
-            if (gop.found_existing) continue;
-            const owned = try allocator.dupe(u8, name);
-            gop.key_ptr.* = owned;
-            try names.append(allocator, owned);
-        }
-    } else |_| {}
-
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-    const w = &aw.writer;
-
-    try w.writeAll("{\"count\":");
-    try std.json.Stringify.value(names.items.len, .{}, w);
-    try w.writeAll(",\"names\":[");
-    for (names.items, 0..) |n, i| {
-        if (i > 0) try w.writeByte(',');
-        try std.json.Stringify.value(n, .{}, w);
-    }
-    try w.writeAll("]}");
-
-    return aw.toOwnedSlice();
-}
-
-fn buildSnapshotsJson(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
-    const empty = "{\"count\":0,\"latest\":null,\"latest_at\":null}";
-
-    const pm = context.getPersistenceManagerAs(PersistenceManager) orelse {
-        return allocator.dupe(u8, empty);
-    };
-
-    const snaps = pm.listSnapshots(allocator) catch {
-        return allocator.dupe(u8, empty);
-    };
-    defer {
-        for (snaps) |s| allocator.free(s);
-        allocator.free(snaps);
-    }
-
-    if (snaps.len == 0) {
-        return allocator.dupe(u8, empty);
-    }
-
-    // IMPORTANT: defer order — `sorted` must be freed before `snaps` because
-    // its element pointers refer into the memory owned by `snaps`. Zig defers
-    // run LIFO, so `sorted` (declared last) is freed first. Do not reorder.
-    const sorted = try allocator.dupe([]const u8, snaps);
-    defer allocator.free(sorted);
-    std.mem.sort([]const u8, sorted, {}, struct {
-        fn cmp(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.cmp);
-
-    const latest_name = sorted[sorted.len - 1];
-    const display_name = if (std.mem.endsWith(u8, latest_name, ".pl"))
-        latest_name[0 .. latest_name.len - 3]
-    else
-        latest_name;
-
-    var timestamp_str: ?[]u8 = null;
-    defer if (timestamp_str) |ts| allocator.free(ts);
-
-    const snap_path = try std.fs.path.join(allocator, &.{ pm.snapshot_dir_path, latest_name });
-    defer allocator.free(snap_path);
-
-    if (std.Io.Dir.openFileAbsolute(io, snap_path, .{})) |f| {
-        defer f.close(io);
-        if (f.stat(io)) |stat| {
-            timestamp_str = formatIso8601(allocator, stat.mtime.nanoseconds) catch null;
-        } else |_| {}
-    } else |_| {}
-
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-    const w = &aw.writer;
-
-    try w.writeAll("{\"count\":");
-    try std.json.Stringify.value(snaps.len, .{}, w);
-    try w.writeAll(",\"latest\":");
-    try std.json.Stringify.value(display_name, .{}, w);
-    try w.writeAll(",\"latest_at\":");
-    if (timestamp_str) |ts| {
-        try std.json.Stringify.value(ts, .{}, w);
-    } else {
-        try w.writeAll("null");
-    }
-    try w.writeByte('}');
-
-    return aw.toOwnedSlice();
-}
-
-fn formatIso8601(allocator: std.mem.Allocator, mtime_ns: i128) ![]u8 {
-    const secs_i64: i64 = @intCast(@divFloor(mtime_ns, std.time.ns_per_s));
-    const secs: u64 = if (secs_i64 > 0) @intCast(secs_i64) else 0;
-    const es = std.time.epoch.EpochSeconds{ .secs = secs };
-    const ep_day = es.getEpochDay();
-    const year_day = ep_day.calculateYearDay();
-    const month_day = year_day.calculateMonthDay();
-    const day_secs = es.getDaySeconds();
-    return allocator.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
-        year_day.year,
-        month_day.month.numeric(),
-        month_day.day_index + 1,
-        day_secs.getHoursIntoDay(),
-        day_secs.getMinutesIntoHour(),
-        day_secs.getSecondsIntoMinute(),
-    });
 }
 
 fn buildPersistenceJson(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
@@ -991,6 +910,131 @@ test "handler with one snapshot returns snapshot metadata" {
     try std.testing.expect(std.mem.indexOf(u8, text, "\"count\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\"latest\":\"kb_v1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "\"latest_at\":\"") != null);
+}
+
+test "overview preserves file modification time when snapshot header differs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "mtime-policy.pl",
+        .data = "%% zpm snapshot 1710000000\n",
+    });
+    try tmp.dir.setTimestamps(std.testing.io, "mtime-policy.pl", .{
+        .modify_timestamp = .{ .new = std.Io.Timestamp.fromNanoseconds(
+            @as(i96, 1_700_000_000) * std.time.ns_per_s,
+        ) },
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path_len = try tmp.dir.realPathFile(std.testing.io, ".", &path_buf);
+    const dir_path = path_buf[0..dir_path_len];
+
+    const engine = try Engine.init(.{}, std.testing.io);
+    defer engine.deinit();
+    context.setEngine(engine);
+    defer context.clearEngine();
+
+    var pm = try PersistenceManager.init(std.testing.allocator, dir_path, dir_path, std.testing.io);
+    defer pm.deinit();
+    context.setPersistenceManager(&pm);
+    defer context.clearPersistenceManager();
+
+    const result = try handler(null, std.testing.io, allocator, null);
+
+    try std.testing.expect(!result.is_error);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        result.content[0].text.text,
+        "\"latest_at\":\"2023-11-14T22:13:20Z\"",
+    ) != null);
+}
+
+test "overview returns empty assumptions when shared assumption collection fails" {
+    const json = try buildAssumptionsJsonFromCollection(
+        std.testing.allocator,
+        engine_mod.EngineError.QueryFailed,
+    );
+    defer std.testing.allocator.free(json);
+
+    try std.testing.expectEqualStrings("{\"count\":0,\"names\":[]}", json);
+}
+
+test "overview returns empty snapshots when shared snapshot collection fails" {
+    const json = try buildSnapshotsJsonFromCollection(
+        std.testing.allocator,
+        kb_state.SnapshotMetadataError.SnapshotEnumerationFailed,
+    );
+    defer std.testing.allocator.free(json);
+
+    try std.testing.expectEqualStrings(
+        "{\"count\":0,\"latest\":null,\"latest_at\":null}",
+        json,
+    );
+}
+
+test "overview retains latest snapshot with null timestamp when timestamp inspection fails" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const json = try buildSnapshotsJsonFromCollection(allocator, .{
+        .count = 2,
+        .latest = try allocator.dupe(u8, "selected"),
+        .latest_at = null,
+    });
+
+    try std.testing.expectEqualStrings(
+        "{\"count\":2,\"latest\":\"selected\",\"latest_at\":null}",
+        json,
+    );
+}
+
+test "overview preserves assumption and snapshot JSON after shared collection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const names = try allocator.alloc([]u8, 2);
+    names[0] = try allocator.dupe(u8, "alpha");
+    names[1] = try allocator.dupe(u8, "beta");
+    const assumptions_json = try buildAssumptionsJsonFromCollection(allocator, .{ .names = names });
+    const snapshots_json = try buildSnapshotsJsonFromCollection(allocator, .{
+        .count = 2,
+        .latest = try allocator.dupe(u8, "zeta"),
+        .latest_at = try allocator.dupe(u8, "2023-11-14T22:13:20Z"),
+    });
+
+    try std.testing.expectEqualStrings(
+        "{\"count\":2,\"names\":[\"alpha\",\"beta\"]}",
+        assumptions_json,
+    );
+    try std.testing.expectEqualStrings(
+        "{\"count\":2,\"latest\":\"zeta\",\"latest_at\":\"2023-11-14T22:13:20Z\"}",
+        snapshots_json,
+    );
+}
+
+test "overview maps shared assumption allocation failure to OutOfMemory" {
+    try std.testing.expectError(
+        mcp.tools.ToolError.OutOfMemory,
+        buildAssumptionsJsonFromCollection(
+            std.testing.allocator,
+            engine_mod.EngineError.OutOfMemory,
+        ),
+    );
+}
+
+test "overview maps shared snapshot allocation failure to OutOfMemory" {
+    try std.testing.expectError(
+        mcp.tools.ToolError.OutOfMemory,
+        buildSnapshotsJsonFromCollection(
+            std.testing.allocator,
+            kb_state.SnapshotMetadataError.OutOfMemory,
+        ),
+    );
 }
 
 test "handler snapshot timestamp matches ISO-8601 format" {
