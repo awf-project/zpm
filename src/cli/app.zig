@@ -44,7 +44,7 @@ fn assembleCommands(runner: *cli.AppRunner) ![]cli.Command {
 
     tmp[0] = cli.Command{
         .name = "init",
-        .description = .{ .one_line = "Initialize a .zpm/ project directory" },
+        .description = .{ .one_line = "Initialize .zpm/ and synchronize existing AGENTS.md first, otherwise existing CLAUDE.md, otherwise create AGENTS.md" },
         .target = .{ .action = .{ .exec = init_cli.initAction } },
     };
     tmp[1] = cli.Command{
@@ -115,15 +115,31 @@ test "version output propagates flush failure" {
     try std.testing.expectEqualStrings(expected, writer.buffered());
 }
 
+const AppFixture = struct {
+    arena: std.heap.ArenaAllocator = .init(std.testing.allocator),
+    environ_map: std.process.Environ.Map = .init(std.testing.allocator),
+    process: std.process.Init = undefined,
+    runner: cli.AppRunner = undefined,
+
+    // The runner borrows process state, so initialize it in place.
+    fn build(self: *AppFixture) !cli.App {
+        self.process = makeTestInit(&self.arena, &self.environ_map);
+        self.runner = cli.AppRunner.init(&self.process);
+        errdefer self.deinit();
+        return buildApp(&self.runner);
+    }
+
+    fn deinit(self: *AppFixture) void {
+        self.runner.deinit();
+        self.environ_map.deinit();
+        self.arena.deinit();
+    }
+};
+
 test "buildApp returns app with correct number of subcommands" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var environ_map = std.process.Environ.Map.init(std.testing.allocator);
-    defer environ_map.deinit();
-    const fake_init = makeTestInit(&arena, &environ_map);
-    var runner = cli.AppRunner.init(&fake_init);
-    defer runner.deinit();
-    const app = try buildApp(&runner);
+    var fixture: AppFixture = .{};
+    const app = try fixture.build();
+    defer fixture.deinit();
     try std.testing.expect(app.command.target == .subcommands);
     // 5 fixed subcommands (init, serve, upgrade, version, memory) + one per registry entry.
     // Derived from the registry so this test stays in sync automatically.
@@ -132,14 +148,9 @@ test "buildApp returns app with correct number of subcommands" {
 }
 
 test "buildApp first four subcommands are init, serve, upgrade, version" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var environ_map = std.process.Environ.Map.init(std.testing.allocator);
-    defer environ_map.deinit();
-    const fake_init = makeTestInit(&arena, &environ_map);
-    var runner = cli.AppRunner.init(&fake_init);
-    defer runner.deinit();
-    const app = try buildApp(&runner);
+    var fixture: AppFixture = .{};
+    const app = try fixture.build();
+    defer fixture.deinit();
     const subs = app.command.target.subcommands;
     try std.testing.expectEqualStrings("init", subs[0].name);
     try std.testing.expectEqualStrings("serve", subs[1].name);
@@ -147,15 +158,26 @@ test "buildApp first four subcommands are init, serve, upgrade, version" {
     try std.testing.expectEqualStrings("version", subs[3].name);
 }
 
+test "init help documents instruction file selection precedence" {
+    var fixture: AppFixture = .{};
+    const app = try fixture.build();
+    defer fixture.deinit();
+    const description = app.command.target.subcommands[0].description.?.one_line;
+
+    const agents_existing = std.mem.indexOf(u8, description, "existing AGENTS.md") orelse
+        return error.MissingAgentsPrecedence;
+    const claude_existing = std.mem.indexOf(u8, description, "existing CLAUDE.md") orelse
+        return error.MissingClaudePrecedence;
+    const agents_created = std.mem.indexOf(u8, description, "create AGENTS.md") orelse
+        return error.MissingAgentsCreation;
+    try std.testing.expect(agents_existing < claude_existing);
+    try std.testing.expect(claude_existing < agents_created);
+}
+
 test "buildApp fifth subcommand is the memory group with 4 subcommands" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var environ_map = std.process.Environ.Map.init(std.testing.allocator);
-    defer environ_map.deinit();
-    const fake_init = makeTestInit(&arena, &environ_map);
-    var runner = cli.AppRunner.init(&fake_init);
-    defer runner.deinit();
-    const app = try buildApp(&runner);
+    var fixture: AppFixture = .{};
+    const app = try fixture.build();
+    defer fixture.deinit();
     const subs = app.command.target.subcommands;
     try std.testing.expectEqualStrings("memory", subs[4].name);
     try std.testing.expect(subs[4].target == .subcommands);
@@ -163,14 +185,9 @@ test "buildApp fifth subcommand is the memory group with 4 subcommands" {
 }
 
 test "buildApp tool subcommands match registry kebab names" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var environ_map = std.process.Environ.Map.init(std.testing.allocator);
-    defer environ_map.deinit();
-    const fake_init = makeTestInit(&arena, &environ_map);
-    var runner = cli.AppRunner.init(&fake_init);
-    defer runner.deinit();
-    const app = try buildApp(&runner);
+    var fixture: AppFixture = .{};
+    const app = try fixture.build();
+    defer fixture.deinit();
     const subs = app.command.target.subcommands;
     const defs = registry.all();
     for (defs, 0..) |def, i| {
@@ -179,14 +196,9 @@ test "buildApp tool subcommands match registry kebab names" {
 }
 
 test "buildApp every tool subcommand has --format option" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var environ_map = std.process.Environ.Map.init(std.testing.allocator);
-    defer environ_map.deinit();
-    const fake_init = makeTestInit(&arena, &environ_map);
-    var runner = cli.AppRunner.init(&fake_init);
-    defer runner.deinit();
-    const app = try buildApp(&runner);
+    var fixture: AppFixture = .{};
+    const app = try fixture.build();
+    defer fixture.deinit();
     const subs = app.command.target.subcommands;
     var idx: usize = 5;
     while (idx < subs.len) : (idx += 1) {
