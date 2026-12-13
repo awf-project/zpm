@@ -5,9 +5,11 @@
 . "$(dirname "$0")/test_helpers.sh"
 
 BINARY="$(cd "$(dirname "${1:-zig-out/bin/zpm}")" && pwd)/$(basename "${1:-zig-out/bin/zpm}")"
+TIMEOUT=5
 
 assert_scenario_discovered "$0" "zpm version writes the canonical version to stdout"
 assert_scenario_discovered "$0" "zpm version help describes the command"
+assert_scenario_discovered "$0" "init publishes complete MCP guidance without changing existing knowledge"
 
 # Track every temp dir so a Ctrl-C or set -e abort doesn't leak them.
 TEMP_DIRS=()
@@ -39,6 +41,73 @@ capture_cli_in_zpm_dir() {
     pushd "$dir" >/dev/null
     capture_cli "$@"
     popd >/dev/null
+}
+
+instruction_file_metadata() {
+    if stat -c '%d:%i:%a' "$1" >/dev/null 2>&1; then
+        stat -c '%d:%i:%a' "$1"
+    else
+        stat -f '%d:%i:%Lp' "$1"
+    fi
+}
+
+files_differ() {
+    ! cmp -s "$1" "$2"
+}
+
+seed_initialized_project() {
+    local dir="$1"
+    mkdir -p "$dir/.zpm/data" "$dir/.zpm/kb/default"
+    printf '%s\n' ':- module(default, []).' 'guidance_knowledge_sentinel(preserved).' \
+        >"$dir/.zpm/kb/default/knowledge.pl"
+}
+
+run_guidance_init() {
+    local dir="$1" label="$2"
+    pushd "$dir" >/dev/null
+    capture_cli init
+    popd >/dev/null
+    assert_exit_code "$label exits 0" "$CLI_EXIT" 0
+    GUIDANCE_OUTPUTS+="$CLI_OUTPUT"
+}
+
+extract_guidance_block() {
+    awk '
+        /^<!-- zpm:mcp:start -->$/ { inside = 1 }
+        inside { print }
+        /^<!-- zpm:mcp:end -->$/ { exit }
+    ' "$1" >"$2"
+}
+
+assert_guidance_matches_tools_list() {
+    local instruction_path="$1" label="$2" work_dir="$3"
+    local block_path="$work_dir/guidance-block" names_path="$work_dir/guidance-names"
+    local expected_count actual_count
+
+    extract_guidance_block "$instruction_path" "$block_path"
+    sed -n 's/^| .* | \([a-z0-9_][a-z0-9_]*\) |$/\1/p' "$block_path" | sort >"$names_path"
+    expected_count=$(wc -l <"$GUIDANCE_TOOL_NAMES" | tr -d '[:space:]')
+    actual_count=$(wc -l <"$names_path" | tr -d '[:space:]')
+
+    assert_equals "$label has one start marker" "1" "$(grep -cF '<!-- zpm:mcp:start -->' "$instruction_path")"
+    assert_equals "$label has one end marker" "1" "$(grep -cF '<!-- zpm:mcp:end -->' "$instruction_path")"
+    assert_equals "$label has the usage heading" "## ZPM MCP Usage" "$(sed -n '2p' "$block_path")"
+    assert_equals "$label separates the heading" "" "$(sed -n '3p' "$block_path")"
+    assert_equals "$label explains when to use ZPM" \
+        "Use ZPM's Prolog-backed memory to retain project knowledge, query relationships, and reason about dependencies." \
+        "$(sed -n '4p' "$block_path")"
+    assert_equals "$label separates the table" "" "$(sed -n '5p' "$block_path")"
+    assert_equals "$label has the exact table header" "| Intent | ZPM MCP |" "$(sed -n '6p' "$block_path")"
+    assert_equals "$label has the exact table separator" "| --- | --- |" "$(sed -n '7p' "$block_path")"
+    assert_equals "$label row count matches tools/list" "$expected_count" "$actual_count"
+    assert_true "$label names equal the live tools/list set" cmp -s "$GUIDANCE_TOOL_NAMES" "$names_path"
+    assert_equals "$label contains no extra block lines" "$((expected_count + 8))" "$(wc -l <"$block_path" | tr -d '[:space:]')"
+    assert_true "$label has no client prefix" sh -c '! grep -qF "mcp__" "$1"' _ "$block_path"
+    assert_true "$label has no call example" sh -c '! grep -qF "tools/call" "$1"' _ "$block_path"
+    assert_true "$label has no JSON or schema content" sh -c '! grep -Eq "inputSchema|[{}]" "$1"' _ "$block_path"
+
+    uniq -d "$names_path" >"$work_dir/duplicate-guidance-names"
+    assert_true "$label has no obsolete or duplicate row" test ! -s "$work_dir/duplicate-guidance-names"
 }
 
 # --- Help and version ---
@@ -77,6 +146,78 @@ assert_true "version help shows usage" grep -qF "USAGE:" "$VERSION_STDOUT"
 assert_true "version help shows the command" grep -Eq '^[[:space:]]+zpm version([[:space:]]|$)' "$VERSION_STDOUT"
 assert_true "version help shows the description" grep -qF "Print zpm version and exit" "$VERSION_STDOUT"
 assert_true "version help stderr is empty" test ! -s "$VERSION_STDERR"
+
+echo "Test: init publishes complete MCP guidance without changing existing knowledge"
+GUIDANCE_OUTPUTS=""
+GUIDANCE_ROOT=$(mktemp -d)
+TEMP_DIRS+=("$GUIDANCE_ROOT")
+GUIDANCE_TOOL_NAMES="$GUIDANCE_ROOT/advertised-tool-names"
+TOOLS_LIST_RESPONSE=$(send_mcp '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}')
+jq -er '.result.tools[].name' <<<"$TOOLS_LIST_RESPONSE" | sort >"$GUIDANCE_TOOL_NAMES"
+assert_true "live tools/list advertises at least one tool" test -s "$GUIDANCE_TOOL_NAMES"
+
+AGENTS_ONLY_DIR="$GUIDANCE_ROOT/agents-only"
+seed_initialized_project "$AGENTS_ONLY_DIR"
+printf '%s\n' 'agents-prefix-sentinel' >"$AGENTS_ONLY_DIR/prefix.expected"
+printf '%s' $'\nagents-suffix-sentinel' >"$AGENTS_ONLY_DIR/suffix.expected"
+{
+    printf '%s\n' 'agents-prefix-sentinel'
+    printf '%s\n' '<!-- zpm:mcp:start -->' '| Intent | ZPM MCP |' '| --- | --- |' '| obsolete intent | obsolete_tool |'
+    printf '%s' '<!-- zpm:mcp:end -->'
+    printf '%s' $'\nagents-suffix-sentinel'
+} >"$AGENTS_ONLY_DIR/AGENTS.md"
+cp "$AGENTS_ONLY_DIR/AGENTS.md" "$AGENTS_ONLY_DIR/agents.before"
+cp "$AGENTS_ONLY_DIR/.zpm/kb/default/knowledge.pl" "$AGENTS_ONLY_DIR/knowledge.before"
+run_guidance_init "$AGENTS_ONLY_DIR" "AGENTS-only already-initialized workflow"
+assert_contains "AGENTS-only workflow reports already initialized" "$CLI_OUTPUT" "already initialized"
+assert_true "AGENTS-only selected file is refreshed" files_differ "$AGENTS_ONLY_DIR/agents.before" "$AGENTS_ONLY_DIR/AGENTS.md"
+assert_true "AGENTS-only does not create CLAUDE.md" test ! -e "$AGENTS_ONLY_DIR/CLAUDE.md"
+assert_true "AGENTS-only preserves exact prefix bytes" sh -c 'head -c "$(wc -c <"$2")" "$1" | cmp -s - "$2"' _ "$AGENTS_ONLY_DIR/AGENTS.md" "$AGENTS_ONLY_DIR/prefix.expected"
+assert_true "AGENTS-only preserves exact suffix bytes" sh -c 'tail -c "$(wc -c <"$2")" "$1" | cmp -s - "$2"' _ "$AGENTS_ONLY_DIR/AGENTS.md" "$AGENTS_ONLY_DIR/suffix.expected"
+assert_true "changed init preserves knowledge bytes" cmp -s "$AGENTS_ONLY_DIR/knowledge.before" "$AGENTS_ONLY_DIR/.zpm/kb/default/knowledge.pl"
+assert_guidance_matches_tools_list "$AGENTS_ONLY_DIR/AGENTS.md" "AGENTS-only guidance" "$AGENTS_ONLY_DIR"
+
+cp "$AGENTS_ONLY_DIR/AGENTS.md" "$AGENTS_ONLY_DIR/agents.current"
+cp "$AGENTS_ONLY_DIR/.zpm/kb/default/knowledge.pl" "$AGENTS_ONLY_DIR/knowledge.current"
+AGENTS_METADATA_BEFORE=$(instruction_file_metadata "$AGENTS_ONLY_DIR/AGENTS.md")
+run_guidance_init "$AGENTS_ONLY_DIR" "current-guidance rerun"
+AGENTS_METADATA_AFTER=$(instruction_file_metadata "$AGENTS_ONLY_DIR/AGENTS.md")
+assert_true "current-guidance rerun preserves exact instruction bytes" cmp -s "$AGENTS_ONLY_DIR/agents.current" "$AGENTS_ONLY_DIR/AGENTS.md"
+assert_equals "current-guidance rerun preserves device inode and permissions" "$AGENTS_METADATA_BEFORE" "$AGENTS_METADATA_AFTER"
+assert_true "current-guidance rerun preserves knowledge bytes" cmp -s "$AGENTS_ONLY_DIR/knowledge.current" "$AGENTS_ONLY_DIR/.zpm/kb/default/knowledge.pl"
+assert_equals "current-guidance rerun keeps one block" "1" "$(grep -cF '<!-- zpm:mcp:start -->' "$AGENTS_ONLY_DIR/AGENTS.md")"
+
+CLAUDE_ONLY_DIR="$GUIDANCE_ROOT/claude-only"
+seed_initialized_project "$CLAUDE_ONLY_DIR"
+printf '%s' 'claude-only instructions' >"$CLAUDE_ONLY_DIR/CLAUDE.md"
+cp "$CLAUDE_ONLY_DIR/CLAUDE.md" "$CLAUDE_ONLY_DIR/claude.before"
+run_guidance_init "$CLAUDE_ONLY_DIR" "CLAUDE-only already-initialized workflow"
+assert_true "CLAUDE-only selected file is refreshed" files_differ "$CLAUDE_ONLY_DIR/claude.before" "$CLAUDE_ONLY_DIR/CLAUDE.md"
+assert_true "CLAUDE-only does not create AGENTS.md" test ! -e "$CLAUDE_ONLY_DIR/AGENTS.md"
+assert_guidance_matches_tools_list "$CLAUDE_ONLY_DIR/CLAUDE.md" "CLAUDE-only guidance" "$CLAUDE_ONLY_DIR"
+
+BOTH_DIR="$GUIDANCE_ROOT/both"
+seed_initialized_project "$BOTH_DIR"
+printf '%s' 'both-agents instructions' >"$BOTH_DIR/AGENTS.md"
+printf '%s' 'both-claude instructions' >"$BOTH_DIR/CLAUDE.md"
+cp "$BOTH_DIR/AGENTS.md" "$BOTH_DIR/agents.before"
+cp "$BOTH_DIR/CLAUDE.md" "$BOTH_DIR/claude.before"
+run_guidance_init "$BOTH_DIR" "both-files already-initialized workflow"
+assert_true "both-files refreshes AGENTS.md" files_differ "$BOTH_DIR/agents.before" "$BOTH_DIR/AGENTS.md"
+assert_true "both-files preserves CLAUDE.md byte-for-byte" cmp -s "$BOTH_DIR/claude.before" "$BOTH_DIR/CLAUDE.md"
+assert_guidance_matches_tools_list "$BOTH_DIR/AGENTS.md" "both-files guidance" "$BOTH_DIR"
+
+NEITHER_DIR="$GUIDANCE_ROOT/neither"
+mkdir -p "$NEITHER_DIR"
+run_guidance_init "$NEITHER_DIR" "neither-file fresh workflow"
+assert_contains "neither-file workflow reports fresh initialization" "$CLI_OUTPUT" "Initialized .zpm/ project directory"
+assert_true "neither-file workflow creates AGENTS.md" test -f "$NEITHER_DIR/AGENTS.md"
+assert_true "neither-file workflow does not create CLAUDE.md" test ! -e "$NEITHER_DIR/CLAUDE.md"
+assert_guidance_matches_tools_list "$NEITHER_DIR/AGENTS.md" "neither-file guidance" "$NEITHER_DIR"
+
+assert_not_contains "CLI output excludes instruction prefix bytes" "$GUIDANCE_OUTPUTS" "agents-prefix-sentinel"
+assert_not_contains "CLI output excludes instruction suffix bytes" "$GUIDANCE_OUTPUTS" "agents-suffix-sentinel"
+assert_not_contains "CLI output excludes knowledge bytes" "$GUIDANCE_OUTPUTS" "guidance_knowledge_sentinel"
 
 # --- Subcommand error paths (zig-cli driven; stderr is silently dropped by a
 #     known zig-cli flush bug, so we only assert exit codes here, not text). ---
