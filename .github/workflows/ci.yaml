@@ -36,8 +36,11 @@ jobs:
         with:
           version: ${{ env.ZIG_VERSION }}
 
-      - name: Run tests
+      - name: Run unit tests
         run: zig build test
+
+      - name: Run functional tests
+        run: make functional-test
 
   build:
     needs: [lint, test]
